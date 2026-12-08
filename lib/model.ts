@@ -45,16 +45,16 @@ export interface ModelConfig {
 }
 
 export const DEFAULT_MODEL: ModelConfig = {
-  huber_delta: 0.45,
-  shrinkage_k: 8,
-  ridge_slope: 0.5,
-  growth_floor: -40,
-  growth_cap: 80,
+  huber_delta: 0.55,
+  shrinkage_k: 16,
+  ridge_slope: 2.0,
+  growth_floor: -35,
+  growth_cap: 60,
   unknown_age_days: 365,
   airdrop_alloc_pct: 10,
 };
 
-export const MODEL_VERSION = 'huber-size-curve-v4.0';
+export const MODEL_VERSION = 'huber-size-curve-v5.0';
 
 export interface FittedRegression {
   peer_count: number;
@@ -87,7 +87,7 @@ export interface FarmSummary {
   total_time_min: number;
   est_net_roi_pct: number;
   primary_chain: string;
-  gas_tier: 'L1-High' | 'L1-Mid' | 'L2-Low';
+  gas_tier: 'L1-High' | 'L1-Mid' | 'L2-Low' | 'Sub-Cent';
   risk_flags: string[];
 }
 
@@ -318,13 +318,15 @@ function designRow(
   return [1, xTvl, g7, xAge];
 }
 
-/** Deduplicate clean DeFi live-token peers (excluding CEX, bridges, LSTs, and versioned pools). */
+/** Deduplicate clean DeFi live-token peers (excluding CEX, bridges, LSTs, versioned pools, and non-TVL extreme ratio outliers). */
 export function selectCalibrationPeers(protocols: SnapshotProtocol[]): SnapshotProtocol[] {
   const byToken = new Map<string, SnapshotProtocol>();
   for (const p of protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
     if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) continue;
     if (VERSIONED_RE.test(p.name)) continue;
+    const ratio = p.mcap_usd / p.tvl_usd;
+    if (ratio < 0.02 || ratio > 10) continue;
     const key = (p.symbol ?? p.gecko_id ?? p.slug).toUpperCase();
     const prev = byToken.get(key);
     if (!prev || p.tvl_usd > prev.tvl_usd) byToken.set(key, p);
@@ -337,11 +339,11 @@ function fitHuberCore(
   cfg: ModelConfig,
 ): { coef: number[]; catAdj: Record<string, number>; catCounts: Record<string, number> } {
   if (peers.length < 5) {
-    return { coef: [3.5, 0.5, 0.25, 0.05], catAdj: {}, catCounts: {} };
+    return { coef: [2.6, 0.59, 0.16, 0.03], catAdj: {}, catCounts: {} };
   }
   const X = peers.map((p) => designRow(p.tvl_usd, p.change_7d, p.age_days, cfg));
   const y = peers.map((p) => Math.log10(p.mcap_usd));
-  const ridges = [0, 0.01, cfg.ridge_slope, cfg.ridge_slope];
+  const ridges = [0, 0, cfg.ridge_slope, cfg.ridge_slope];
   let w = new Array<number>(peers.length).fill(1);
   let coef = solveWeightedRidge(X, y, w, ridges);
   for (let it = 0; it < 25; it++) {
@@ -364,10 +366,12 @@ function fitHuberCore(
   const catAdj: Record<string, number> = {};
   const catCounts: Record<string, number> = {};
   for (const [cat, arr] of byCat.entries()) {
-    arr.sort((a, b) => a - b);
     const n = arr.length;
     catCounts[cat] = n;
-    catAdj[cat] = (n / (n + cfg.shrinkage_k)) * quantile(arr, 0.5);
+    if (n >= 3) {
+      const meanRes = arr.reduce((s, v) => s + v, 0) / n;
+      catAdj[cat] = (n / (n + cfg.shrinkage_k)) * meanRes;
+    }
   }
   return { coef, catAdj, catCounts };
 }
@@ -514,32 +518,34 @@ export function computeImpliedValue(
 
 function selectPrimaryChain(chains: string[]): string {
   if (chains.length === 0) return 'its primary chain';
-  // Prefer lower-gas execution chain when a protocol supports both Ethereum and an L2/alt-L1.
-  const lowGasOrder = ['Base', 'Arbitrum', 'Optimism', 'Solana', 'Monad', 'Avalanche', 'Polygon', 'BSC', 'Binance', 'Sui', 'Aptos', 'Tron', 'Ink', 'Plume Mainnet'];
+  const lowGasOrder = ['Solana', 'Base', 'Arbitrum', 'Optimism', 'Polygon', 'Avalanche', 'BSC', 'Binance', 'Tron', 'Sui', 'Aptos', 'Monad', 'Ink', 'Plume Mainnet'];
   for (const preferred of lowGasOrder) {
     if (chains.includes(preferred)) return preferred;
   }
   return chains[0]!;
 }
 
-function gasProfile(chain: string): { tier: 'L1-High' | 'L1-Mid' | 'L2-Low'; txUsd: number; label: string } {
+const SUB_CENT_CHAINS = new Set(['solana', 'tron', 'polygon', 'bsc', 'binance', 'sui', 'aptos', 'avalanche', 'algorand', 'stellar', 'near']);
+
+function gasProfile(chain: string): { tier: 'L1-High' | 'L1-Mid' | 'L2-Low' | 'Sub-Cent'; txUsd: number; label: string } {
   const lc = chain.toLowerCase();
-  if (lc === 'ethereum') return { tier: 'L1-High', txUsd: 8, label: '$6-$14 gas on Ethereum' };
-  if (lc === 'bitcoin' || lc === 'bittensor') return { tier: 'L1-Mid', txUsd: 4, label: '$3-$6 network fee' };
-  return { tier: 'L2-Low', txUsd: 0.35, label: 'under $0.50 gas on ' + chain };
+  if (lc === 'ethereum') return { tier: 'L1-High', txUsd: 4.5, label: '$4-$8 gas on Ethereum' };
+  if (lc === 'bitcoin' || lc === 'bittensor') return { tier: 'L1-Mid', txUsd: 2.5, label: '$2-$4 network fee' };
+  if (SUB_CENT_CHAINS.has(lc)) return { tier: 'Sub-Cent', txUsd: 0.05, label: 'under $0.05 gas on ' + chain };
+  return { tier: 'L2-Low', txUsd: 0.35, label: 'under $0.40 gas on ' + chain };
 }
 
 function capitalForTvl(tvl: number): number {
-  if (tvl >= 1_000_000_000) return 500;
-  if (tvl >= 200_000_000) return 250;
-  if (tvl >= 50_000_000) return 100;
-  return 50;
+  if (tvl >= 1_000_000_000) return 1000;
+  if (tvl >= 300_000_000) return 500;
+  if (tvl >= 100_000_000) return 250;
+  return 100;
 }
 
 function holdDaysForProtocol(age: number | null, change7d: number | null): number {
   if (age === null) return 45;
-  if (age < 180 || (change7d !== null && change7d >= 15)) return 60;
-  if (age < 365) return 45;
+  if (age < 180 || (change7d !== null && change7d >= 10)) return 60;
+  if (age < 400) return 45;
   return 30;
 }
 
@@ -631,7 +637,7 @@ export function buildFarmPlan(
   const capital = capitalForTvl(p.tvl_usd);
   const holdDays = holdDaysForProtocol(age, p.change_7d);
   const weeks = Math.max(4, Math.ceil(holdDays / 7));
-  const estGasUsd = Math.max(1, Math.round((2 + Math.ceil(weeks / 2)) * gas.txUsd));
+  const estGasUsd = gas.tier === 'Sub-Cent' ? 0.5 : Math.max(1, Math.round((2 + Math.ceil(weeks / 2)) * gas.txUsd));
   const totalTimeMin = 5 + 15 + (p.chains.length > 1 ? 10 : 2) + weeks * 10 + 10;
   const estGrossUsd = (capital * estYieldPer1k) / 1000;
   const estNetRoiPct = capital > 0 ? Math.round(((estGrossUsd - estGasUsd) / capital) * 1000) / 10 : 0;
