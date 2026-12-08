@@ -72,92 +72,144 @@
       : sorted[base];
   }
 
-  /** Empirical Bayes category calibration directly from all live-token peers in the snapshot. */
-  function calibrateCategoryMultiples(livePeers, cfg) {
-    const allRatios = [];
-    const byCat = new Map();
-    for (const p of livePeers || []) {
-      if (!p.mcap_usd || p.mcap_usd <= 0 || !p.tvl_usd || p.tvl_usd <= 0) continue;
-      const ratio = clamp(p.mcap_usd / p.tvl_usd, 0.05, 1.2);
-      allRatios.push(ratio);
-      const cat = p.category || 'Uncategorized';
-      const arr = byCat.get(cat) || [];
-      arr.push(ratio);
-      byCat.set(cat, arr);
+  function solveWeightedRidge(X, y, w, ridges) {
+    const m = X[0].length;
+    const A = Array.from({ length: m }, () => new Array(m).fill(0));
+    const b = new Array(m).fill(0);
+    for (let i = 0; i < X.length; i++) {
+      const wi = w[i], xi = X[i];
+      for (let j = 0; j < m; j++) {
+        b[j] += wi * xi[j] * y[i];
+        for (let k = 0; k < m; k++) A[j][k] += wi * xi[j] * xi[k];
+      }
     }
-    allRatios.sort((a, b) => a - b);
-    const globalMedian = allRatios.length > 0
-      ? clamp(quantile(allRatios, 0.5), cfg.multiple_min, cfg.multiple_max)
-      : cfg.global_fallback_multiple;
-    const gBear = allRatios.length > 0 ? clamp(quantile(allRatios, 0.25) / Math.max(globalMedian, 0.05), 0.5, 0.8) : 0.65;
-    const gBull = allRatios.length > 0 ? clamp(quantile(allRatios, 0.75) / Math.max(globalMedian, 0.05), 1.25, 1.9) : 1.45;
-    const comps = {};
-    for (const [cat, arr] of byCat.entries()) {
-      arr.sort((a, b) => a - b);
-      const n = arr.length;
-      const rawMed = quantile(arr, 0.5);
-      const w = n / (n + cfg.shrinkage_k);
-      const cal = clamp(w * rawMed + (1 - w) * globalMedian, cfg.multiple_min, cfg.multiple_max);
-      const iqrW = n >= 3 ? n / (n + 4) : 0;
-      const catBear = n >= 3 ? clamp(quantile(arr, 0.25) / Math.max(rawMed, 0.05), 0.45, 0.85) : gBear;
-      const catBull = n >= 3 ? clamp(quantile(arr, 0.75) / Math.max(rawMed, 0.05), 1.2, 2.1) : gBull;
-      comps[cat] = {
-        peer_count: n,
-        raw_median: Math.round(rawMed * 1e4) / 1e4,
-        calibrated_multiple: Math.round(cal * 1e4) / 1e4,
-        bear_ratio: Math.round(clamp(iqrW * catBear + (1 - iqrW) * gBear, 0.45, 0.85) * 1e4) / 1e4,
-        bull_ratio: Math.round(clamp(iqrW * catBull + (1 - iqrW) * gBull, 1.2, 2.1) * 1e4) / 1e4,
-      };
+    for (let j = 0; j < m; j++) A[j][j] += ridges[j];
+    for (let i = 0; i < m; i++) {
+      let piv = i;
+      for (let r = i + 1; r < m; r++) if (Math.abs(A[r][i]) > Math.abs(A[piv][i])) piv = r;
+      [A[i], A[piv]] = [A[piv], A[i]];
+      [b[i], b[piv]] = [b[piv], b[i]];
+      const d = A[i][i] || 1e-12;
+      for (let k = i; k < m; k++) A[i][k] /= d;
+      b[i] /= d;
+      for (let r = 0; r < m; r++) {
+        if (r === i) continue;
+        const f = A[r][i];
+        for (let k = i; k < m; k++) A[r][k] -= f * A[i][k];
+        b[r] -= f * b[i];
+      }
     }
-    return { globalMedian: Math.round(globalMedian * 1e4) / 1e4, gBear, gBull, comps };
+    return b;
   }
 
-  /** Scores a pre-token protocol purely from TVL, live category comps, 7d growth, age, and chain count. */
-  function computeImpliedRow(row, cal, cfg) {
-    const comp = cal.comps[row.category || 'Uncategorized'];
-    const catMult = comp ? comp.calibrated_multiple : cal.globalMedian;
-    const bearRatio = comp ? comp.bear_ratio : cal.gBear;
-    const bullRatio = comp ? comp.bull_ratio : cal.gBull;
-    const rawGrowth = typeof row.change_7d === 'number' && Number.isFinite(row.change_7d) ? row.change_7d : 0;
-    const growthPct = clamp(rawGrowth, cfg.growth_floor, cfg.growth_cap);
-    const growthMult = 1 + (growthPct / 100) * cfg.growth_weight;
-    const ageForModel = row.age_days ?? cfg.unknown_age_days;
-    const maturityMult =
-      cfg.maturity_floor +
-      (clamp(ageForModel, 0, cfg.maturity_days) / cfg.maturity_days) * (1 - cfg.maturity_floor);
-    const extraChains = clamp(Math.max((row.chains?.length ?? 1) - 1, 0), 0, cfg.chain_bonus_cap_extra);
-    const chainMult = 1 + extraChains * cfg.chain_bonus_per_extra;
-    const effectiveMultiple = catMult * growthMult * maturityMult * chainMult;
-    const implied = Math.max(1, Math.round(row.tvl_usd * effectiveMultiple));
-    const bear = Math.max(1, Math.round(implied * bearRatio));
-    const bull = Math.max(1, Math.round(implied * bullRatio));
+  function designRow(tvlUsd, change7d, ageDays, cfg) {
+    const xTvl = Math.log10(Math.max(tvlUsd, 1));
+    const rawG = typeof change7d === 'number' && Number.isFinite(change7d) ? change7d : 0;
+    const g7 = clamp(rawG, cfg.growth_floor, cfg.growth_cap) / 100;
+    const xAge = Math.log10(Math.max(ageDays ?? cfg.unknown_age_days, 14) / 365);
+    return [1, xTvl, g7, xAge];
+  }
+
+  /** Fits Huber IRLS log-log size-curve regression live on deduplicated clean DeFi peers. */
+  function fitHuberSizeCurve(livePeers, cfg) {
+    const peers = (livePeers || []).filter((p) => p.in_fit && p.mcap_usd > 0 && p.tvl_usd > 0);
+    if (peers.length < 5) {
+      return {
+        intercept: DATA.fit.intercept,
+        beta_tvl: DATA.fit.beta_tvl,
+        beta_growth: DATA.fit.beta_growth,
+        beta_age: DATA.fit.beta_age,
+        catAdj: {},
+        catCounts: {},
+        peer_count: peers.length,
+        bearMult: DATA.fit.residual_bear_mult,
+        bullMult: DATA.fit.residual_bull_mult,
+      };
+    }
+    const X = peers.map((p) => designRow(p.tvl_usd, p.change_7d, p.age_days, cfg));
+    const y = peers.map((p) => Math.log10(p.mcap_usd));
+    const ridges = [0, 0.01, cfg.ridge_slope, cfg.ridge_slope];
+    let w = new Array(peers.length).fill(1);
+    let coef = solveWeightedRidge(X, y, w, ridges);
+    for (let it = 0; it < 25; it++) {
+      for (let i = 0; i < peers.length; i++) {
+        const pred = X[i][0] * coef[0] + X[i][1] * coef[1] + X[i][2] * coef[2] + X[i][3] * coef[3];
+        const r = Math.abs(y[i] - pred);
+        w[i] = r <= cfg.huber_delta ? 1 : cfg.huber_delta / r;
+      }
+      coef = solveWeightedRidge(X, y, w, ridges);
+    }
+    const byCat = new Map();
+    const resAll = [];
+    for (let i = 0; i < peers.length; i++) {
+      const pred = X[i][0] * coef[0] + X[i][1] * coef[1] + X[i][2] * coef[2] + X[i][3] * coef[3];
+      const res = y[i] - pred;
+      resAll.push(res);
+      const cat = peers[i].category || 'Uncategorized';
+      const arr = byCat.get(cat) || [];
+      arr.push(res);
+      byCat.set(cat, arr);
+    }
+    const catAdj = {};
+    const catCounts = {};
+    for (const [cat, arr] of byCat.entries()) {
+      arr.sort((a, b) => a - b);
+      catCounts[cat] = arr.length;
+      catAdj[cat] = (arr.length / (arr.length + cfg.shrinkage_k)) * quantile(arr, 0.5);
+    }
+    resAll.sort((a, b) => a - b);
+    const isDefault = cfg.huber_delta === DATA.model.huber_delta && cfg.shrinkage_k === DATA.model.shrinkage_k && cfg.ridge_slope === DATA.model.ridge_slope;
+    return {
+      intercept: Math.round(coef[0] * 1e4) / 1e4,
+      beta_tvl: Math.round(coef[1] * 1e4) / 1e4,
+      beta_growth: Math.round(coef[2] * 1e4) / 1e4,
+      beta_age: Math.round(coef[3] * 1e4) / 1e4,
+      catAdj,
+      catCounts,
+      peer_count: peers.length,
+      bearMult: isDefault ? DATA.fit.residual_bear_mult : clamp(Math.pow(10, quantile(resAll, 0.25)), 0.25, 0.75),
+      bullMult: isDefault ? DATA.fit.residual_bull_mult : clamp(Math.pow(10, quantile(resAll, 0.75)), 1.4, 3.8),
+    };
+  }
+
+  /** Scores a pre-token protocol purely from fitted Huber size-curve + category residual + 7d growth + age. */
+  function computeImpliedRow(row, fit, cfg) {
+    const catKey = row.category || 'Uncategorized';
+    const x = designRow(row.tvl_usd, row.change_7d, row.age_days, cfg);
+    const logSize = fit.intercept + fit.beta_tvl * x[1];
+    const logGrowth = fit.beta_growth * x[2];
+    const logAge = fit.beta_age * x[3];
+    const logCat = fit.catAdj[catKey] ?? 0;
+
+    const sizeCurveUsd = Math.max(1, Math.round(Math.pow(10, logSize)));
+    const implied = Math.max(1, Math.round(Math.pow(10, logSize + logGrowth + logAge + logCat)));
+    const bear = Math.max(1, Math.round(implied * fit.bearMult));
+    const bull = Math.max(1, Math.round(implied * fit.bullMult));
     const airdropPool = Math.max(1, Math.round(implied * (cfg.airdrop_alloc_pct / 100)));
     const estYieldPer1k = row.tvl_usd > 0 ? Math.round((airdropPool / row.tvl_usd) * 1000) : 0;
 
     return {
       ...row,
-      category_multiple: catMult,
-      category_peers: comp ? comp.peer_count : 0,
-      bear_ratio: bearRatio,
-      bull_ratio: bullRatio,
+      size_curve_usd: sizeCurveUsd,
+      category_adj_mult: Math.round(Math.pow(10, logCat) * 1e4) / 1e4,
+      category_peers: fit.catCounts[catKey] ?? 0,
       implied_value_usd: implied,
       bear_value_usd: bear,
       bull_value_usd: bull,
       airdrop_pool_usd: airdropPool,
       est_yield_per_1k: estYieldPer1k,
-      growth_multiplier: Math.round(growthMult * 1e4) / 1e4,
-      maturity_multiplier: Math.round(maturityMult * 1e4) / 1e4,
-      chain_multiplier: Math.round(chainMult * 1e4) / 1e4,
-      effective_multiple: Math.round(effectiveMultiple * 1e4) / 1e4,
+      growth_multiplier: Math.round(Math.pow(10, logGrowth) * 1e4) / 1e4,
+      age_multiplier: Math.round(Math.pow(10, logAge) * 1e4) / 1e4,
+      effective_multiple: Math.round((implied / Math.max(row.tvl_usd, 1)) * 1e4) / 1e4,
     };
   }
 
   function recomputeBoard() {
-    const cal = calibrateCategoryMultiples(DATA.live, state.cfg);
-    const scored = DATA.rows.map((r) => computeImpliedRow(r, cal, state.cfg));
+    const fit = fitHuberSizeCurve(DATA.live, state.cfg);
+    const scored = DATA.rows.map((r) => computeImpliedRow(r, fit, state.cfg));
     scored.sort((a, b) => b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1));
     scored.forEach((r, idx) => { r.rank = idx + 1; });
-    return { board: scored, cal };
+    return { board: scored, fit };
   }
 
   /** Concrete category- and chain-aware 6-step farm playbook with explicit $ costs and time budgets. */
@@ -265,54 +317,40 @@
     </svg>`;
   }
 
-  function renderMethodRibbon(board) {
-    const catTotals = new Map();
-    for (const r of board) {
-      const cat = r.category || 'Uncategorized';
-      const cur = catTotals.get(cat) || { cat, implied: 0, count: 0, mult: r.category_multiple };
-      cur.implied += r.implied_value_usd;
-      cur.count += 1;
-      catTotals.set(cat, cur);
-    }
-    const topCats = [...catTotals.values()].sort((a, b) => b.implied - a.implied).slice(0, 5);
-    return `<section class="method-bar" aria-label="Valuation formula and top category comps">
-      <div class="method-formula"><span>Model:</span> TVL × CatComp(n) × (1 + clamp(7d) × ${state.cfg.growth_weight.toFixed(2)}) × Maturity(age) × MultiChain</div>
-      <div class="cat-pills">
-        ${topCats
-          .map(
-            (c) => `<button class="cat-pill ${state.category === c.cat ? 'active' : ''}" data-cat-pick="${esc(c.cat)}" title="Filter ${esc(c.cat)} (${c.count} rows, ${fmtUsd(c.implied)} implied)"><strong>${esc(c.cat.length > 16 ? c.cat.slice(0, 15) + '…' : c.cat)}</strong> ${c.mult.toFixed(2)}x</button>`,
-          )
-          .join('')}
-      </div>
-    </section>`;
-  }
-
-  function renderScatterSvg(board, filtered, globalMed) {
+  function renderScatterSvg(board, filtered, fit) {
     const activeSlugs = new Set(filtered.map((r) => r.slug));
     const W = 960;
-    const H = 120;
+    const H = 122;
     const padL = 44;
     const padR = 20;
     const padT = 10;
     const padB = 20;
     const xMin = Math.log10(4_500_000);
     const xMax = Math.log10(3_500_000_000);
-    const yMin = Math.log10(600_000);
-    const yMax = Math.log10(1_500_000_000);
+    const yMin = Math.log10(1_000_000);
+    const yMax = Math.log10(2_500_000_000);
     const mapX = (tvl) => padL + ((clamp(Math.log10(Math.max(tvl, 1)), xMin, xMax) - xMin) / (xMax - xMin)) * (W - padL - padR);
     const mapY = (val) => H - padB - ((clamp(Math.log10(Math.max(val, 1)), yMin, yMax) - yMin) / (yMax - yMin)) * (H - padT - padB);
-    const med = globalMed || DATA.global_comp_median || 0.25;
 
-    const dots = board
+    const liveDots = (DATA.live || [])
+      .filter((p) => p.in_fit)
+      .map((p) => `<circle cx="${mapX(p.tvl_usd).toFixed(1)}" cy="${mapY(p.mcap_usd).toFixed(1)}" r="2.2" fill="#94a3b8" fill-opacity="0.34"><title>Live Peer: ${esc(p.name)} (${esc(p.symbol || '')}) · TVL ${fmtUsd(p.tvl_usd)} · MCap ${fmtUsd(p.mcap_usd)}</title></circle>`)
+      .join('');
+
+    const hX1 = mapX(5e6), hY1 = mapY(Math.pow(10, fit.intercept + fit.beta_tvl * Math.log10(5e6)));
+    const hX2 = mapX(3.2e9), hY2 = mapY(Math.pow(10, fit.intercept + fit.beta_tvl * Math.log10(3.2e9)));
+    const linMed = DATA.fit.global_linear_median || 0.25;
+    const lX1 = mapX(5e6), lY1 = mapY(5e6 * linMed);
+    const lX2 = mapX(3.2e9), lY2 = mapY(3.2e9 * linMed);
+
+    const preDots = board
       .map((r) => {
-        const cx = mapX(r.tvl_usd);
-        const cy = mapY(r.implied_value_usd);
         const isAct = state.scope === 'live' ? true : activeSlugs.has(r.slug);
-        const fill = r.change_7d === null ? '#64748b' : r.change_7d >= 0 ? '#10b981' : '#f43f5e';
-        const rad = r.tier === 'watchlist' ? 3.8 : 2.6;
+        if (!isAct) return '';
+        const fill = r.change_7d === null ? '#38bdf8' : r.change_7d >= 0 ? '#10b981' : '#f43f5e';
+        const rad = r.tier === 'watchlist' ? 4 : 2.8;
         const stroke = r.tier === 'watchlist' ? '#f59e0b' : 'none';
-        const op = isAct ? (r.tier === 'watchlist' ? 0.94 : 0.74) : 0.14;
-        return `<circle class="scatter-dot" data-slug="${esc(r.slug)}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rad}" fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${r.tier === 'watchlist' ? 1.2 : 0}"><title>#${r.rank} ${esc(r.name)} · TVL ${fmtUsd(r.tvl_usd)} · Implied ${fmtUsd(r.implied_value_usd)} (${fmtPct(r.change_7d)})</title></circle>`;
+        return `<circle class="scatter-dot" data-slug="${esc(r.slug)}" cx="${mapX(r.tvl_usd).toFixed(1)}" cy="${mapY(r.implied_value_usd).toFixed(1)}" r="${rad}" fill="${fill}" fill-opacity="0.92" stroke="${stroke}" stroke-width="${r.tier === 'watchlist' ? 1.3 : 0}"><title>#${r.rank} ${esc(r.name)} · TVL ${fmtUsd(r.tvl_usd)} · Implied ${fmtUsd(r.implied_value_usd)} (${fmtPct(r.change_7d)})</title></circle>`;
       })
       .join('');
 
@@ -320,59 +358,66 @@
     const labels = (filtered.length > 0 ? filtered : board)
       .slice(0, 8)
       .map((r) => {
-        const cx = mapX(r.tvl_usd);
-        const cy = mapY(r.implied_value_usd);
-        if (placed.length >= 3 || placed.some((p) => Math.abs(p.x - cx) < 110 && Math.abs(p.y - cy) < 16)) return '';
+        const cx = mapX(r.tvl_usd), cy = mapY(r.implied_value_usd);
+        if (placed.length >= 3 || placed.some((p) => Math.abs(p.x - cx) < 115 && Math.abs(p.y - cy) < 16)) return '';
         placed.push({ x: cx, y: cy });
         const shortName = r.name.length > 16 ? r.name.slice(0, 15) + '…' : r.name;
-        const anchor = cx > W - 130 ? 'end' : 'start';
-        return `<text x="${(cx + (anchor === 'end' ? -8 : 8)).toFixed(1)}" y="${clamp(cy + 3, 12, H - padB - 4).toFixed(1)}" text-anchor="${anchor}" fill="#e2e8f0" font-size="10" font-family="ui-monospace,monospace" pointer-events="none">${esc(shortName)}</text>`;
+        const anchor = cx > W - 135 ? 'end' : 'start';
+        return `<text x="${(cx + (anchor === 'end' ? -8 : 8)).toFixed(1)}" y="${clamp(cy - 5, 13, H - padB - 4).toFixed(1)}" text-anchor="${anchor}" fill="#f1f5f9" font-size="9.5" font-family="ui-monospace,monospace" pointer-events="none">${esc(shortName)}</text>`;
       })
       .join('');
 
     return `<div class="sandbox-viz">
       <div class="viz-head">
-        <span class="viz-title">Live Valuation Map — Implied Value vs. TVL (Filtered Subset Highlighted)</span>
+        <span class="viz-title">Huber Log-Log Size Curve Fit — ${fit.peer_count} Live Peers vs. Filtered Pre-Token Protocols</span>
         <div class="viz-legend">
-          <span><i class="leg-dot" style="background:#10b981"></i>7d +</span>
-          <span><i class="leg-dot" style="background:#f43f5e"></i>7d −</span>
-          <span><i class="leg-dot" style="background:transparent;border:1.5px solid #f59e0b"></i>Watchlist</span>
+          <span><i class="leg-dot" style="background:#94a3b8;opacity:0.55"></i>Live Peers</span>
+          <span><i class="leg-dot" style="background:#38bdf8"></i>Huber TVL^${fit.beta_tvl.toFixed(2)}</span>
+          <span><i class="leg-dot" style="background:#10b981"></i>Filtered Pre-Token</span>
         </div>
       </div>
-      <svg class="scatter-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Implied Launch Value vs TVL scatter plot">
-        ${[[1e6, '$1M'], [1e7, '$10M'], [1e8, '$100M'], [1e9, '$1B']].map(([v, l]) => {
+      <svg class="scatter-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Huber log-log size curve regression fit">
+        ${[[1e7, '$10M'], [1e8, '$100M'], [1e9, '$1B']].map(([v, l]) => {
           const y = mapY(v).toFixed(1);
-          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e2d45" stroke-dasharray="2 3"/><text x="${padL - 5}" y="${Number(y) + 3}" text-anchor="end" fill="#64748b" font-size="9" font-family="ui-monospace,monospace">${l}</text>`;
+          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e2636" stroke-dasharray="2 3"/><text x="${padL - 5}" y="${Number(y) + 3}" text-anchor="end" fill="#64748b" font-size="9" font-family="ui-monospace,monospace">${l}</text>`;
         }).join('')}
         ${[[1e7, '$10M TVL'], [1e8, '$100M TVL'], [1e9, '$1B TVL']].map(([v, l]) => {
           const x = mapX(v).toFixed(1);
-          return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="#1e2d45" stroke-dasharray="2 3"/><text x="${x}" y="${H - 5}" text-anchor="middle" fill="#64748b" font-size="9" font-family="ui-monospace,monospace">${l}</text>`;
+          return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="#1e2636" stroke-dasharray="2 3"/><text x="${x}" y="${H - 5}" text-anchor="middle" fill="#64748b" font-size="9" font-family="ui-monospace,monospace">${l}</text>`;
         }).join('')}
-        <line x1="${mapX(5e6).toFixed(1)}" y1="${mapY(5e6 * med).toFixed(1)}" x2="${mapX(3.2e9).toFixed(1)}" y2="${mapY(3.2e9 * med).toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.42" stroke-dasharray="4 3"/>
-        <text x="${padL + 8}" y="${padT + 10}" fill="#38bdf8" fill-opacity="0.82" font-size="9.5" font-family="ui-monospace,monospace">Dashed line: ${med.toFixed(2)}x live peer median</text>
-        ${dots}
+        <line x1="${lX1.toFixed(1)}" y1="${lY1.toFixed(1)}" x2="${lX2.toFixed(1)}" y2="${lY2.toFixed(1)}" stroke="#64748b" stroke-opacity="0.45" stroke-dasharray="4 3"/>
+        <line x1="${hX1.toFixed(1)}" y1="${hY1.toFixed(1)}" x2="${hX2.toFixed(1)}" y2="${hY2.toFixed(1)}" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.85"/>
+        <text x="${padL + 8}" y="${padT + 10}" fill="#38bdf8" font-size="9.5" font-family="ui-monospace,monospace">Solid: Huber TVL^${fit.beta_tvl.toFixed(2)} (LOOCV R² ${DATA.fit.loocv_log_r2 >= 0 ? '+' : ''}${DATA.fit.loocv_log_r2.toFixed(3)}) · Dashed: Linear ${linMed.toFixed(2)}x (R² ${DATA.fit.linear_log_r2.toFixed(3)})</text>
+        ${liveDots}
+        ${preDots}
         ${labels}
       </svg>
     </div>`;
   }
 
-  function renderDrawer(row, cal) {
+  function renderDrawer(row, fit) {
     if (!row) return '';
     const steps = buildFarmPlan(row);
     const catKey = row.category || 'Uncategorized';
-    const comp = cal.comps[catKey];
-    const sameCatPeers = DATA.live
-      .filter((p) => (p.category || 'Uncategorized') === catKey)
+    const rowLogTvl = Math.log10(Math.max(row.tvl_usd, 1));
+    const peerList = [...(DATA.live || [])]
+      .filter((p) => p.in_fit)
+      .sort((a, b) => {
+        const aSame = (a.category || 'Uncategorized') === catKey ? 0 : 1;
+        const bSame = (b.category || 'Uncategorized') === catKey ? 0 : 1;
+        const da = Math.abs(Math.log10(Math.max(a.tvl_usd, 1)) - rowLogTvl) + aSame * 0.65;
+        const db = Math.abs(Math.log10(Math.max(b.tvl_usd, 1)) - rowLogTvl) + bSame * 0.65;
+        return da - db;
+      })
       .slice(0, 3);
-    const peerList = sameCatPeers.length > 0 ? sameCatPeers : DATA.live.slice(0, 3);
     const gradeCls = row.confidence_grade === 'A' ? 'badge-grade-a' : row.confidence_grade === 'B' ? 'badge-grade-b' : 'badge-grade-c';
     const riskFlags = row.farm_summary.risk_flags || [];
 
     const factors = [
-      { name: 'Category Comp', val: `${row.category_multiple.toFixed(2)}x`, pct: clamp((row.category_multiple / 0.65) * 100, 12, 100), color: '#38bdf8' },
-      { name: '7d Momentum', val: `${row.growth_multiplier.toFixed(2)}x`, pct: clamp((row.growth_multiplier / 1.54) * 100, 12, 100), color: row.growth_multiplier >= 1 ? '#10b981' : '#f43f5e' },
-      { name: 'Pre-Token Age', val: `${row.maturity_multiplier.toFixed(2)}x`, pct: clamp(row.maturity_multiplier * 100, 12, 100), color: '#a78bfa' },
-      { name: 'Multi-Chain', val: `${row.chain_multiplier.toFixed(2)}x`, pct: clamp((row.chain_multiplier / 1.2) * 100, 12, 100), color: '#f59e0b' },
+      { name: `Size Curve (TVL^${fit.beta_tvl.toFixed(2)})`, val: fmtUsd(row.size_curve_usd), pct: clamp((Math.log10(row.size_curve_usd) / 8.5) * 100, 18, 100), color: '#38bdf8' },
+      { name: 'Category Residual', val: `${row.category_adj_mult.toFixed(2)}x`, pct: clamp((row.category_adj_mult / 2.2) * 100, 14, 100), color: '#a78bfa' },
+      { name: `7d Momentum (β=${fit.beta_growth.toFixed(2)})`, val: `${row.growth_multiplier.toFixed(2)}x`, pct: clamp((row.growth_multiplier / 1.5) * 100, 14, 100), color: row.growth_multiplier >= 1 ? '#10b981' : '#f43f5e' },
+      { name: `Track Record (β=${fit.beta_age.toFixed(2)})`, val: `${row.age_multiplier.toFixed(2)}x`, pct: clamp((row.age_multiplier / 1.3) * 100, 14, 100), color: '#f59e0b' },
     ];
 
     return `<aside class="drawer" aria-label="Protocol detail">
@@ -390,9 +435,9 @@
 
       <div class="val-hero">
         <div class="val-box">
-          <div class="val-box-label">Implied Launch Value</div>
+          <div class="val-box-label">Fitted Implied FDV</div>
           <div class="val-box-num">${fmtUsd(row.implied_value_usd)}</div>
-          <div class="val-box-sub">IQR Bear ${fmtUsd(row.bear_value_usd)} · Bull ${fmtUsd(row.bull_value_usd)}</div>
+          <div class="val-box-sub">LOOCV P25 ${fmtUsd(row.bear_value_usd)} · P75 ${fmtUsd(row.bull_value_usd)}</div>
         </div>
         <div class="val-box">
           <div class="val-box-label">Est. Airdrop (${state.cfg.airdrop_alloc_pct}%)</div>
@@ -404,7 +449,7 @@
       <div style="margin-top:4px">${renderRangeSvg(row)}</div>
 
       <div class="drawer-section">
-        <h3><span>Valuation Waterfall (Eff. ${row.effective_multiple.toFixed(2)}x TVL)</span><span style="color:var(--text-2);font-family:var(--font-mono)">${comp ? `${comp.peer_count} live ${esc(catKey)} peers` : `${DATA.live_peer_count} live peers`}</span></h3>
+        <h3><span>Huber Regression Decomposition (Eff. ${row.effective_multiple.toFixed(2)}x)</span><span style="color:var(--text-2);font-family:var(--font-mono)">n=${fit.peer_count} · ${row.category_peers} cat peers</span></h3>
         <div class="factor-list">
           ${factors
             .map(
@@ -454,12 +499,12 @@
       </div>
 
       <div class="drawer-section">
-        <h3><span>${sameCatPeers.length > 0 ? `Live ${esc(catKey)} Comps` : 'Top Live Market Comps'}</span><span>Empirical MCap / TVL</span></h3>
+        <h3><span>Nearest Size-Matched Live Peers</span><span>Actual MCap / TVL</span></h3>
         <div class="peer-list">
           ${peerList
             .map(
               (p) => `<div class="peer-row">
-                <div><strong>${esc(p.name)}</strong> <span style="color:var(--text-3)">${esc(p.symbol || '')} · TVL ${fmtUsd(p.tvl_usd)} · MCap ${fmtUsd(p.mcap_usd)}</span></div>
+                <div><strong>${esc(p.name)}</strong> <span style="color:var(--text-3)">${esc(p.symbol || '')} · ${esc(p.category || '')} · TVL ${fmtUsd(p.tvl_usd)} · MCap ${fmtUsd(p.mcap_usd)}</span></div>
                 <span class="peer-ratio">${p.mcap_tvl_ratio.toFixed(2)}x</span>
               </div>`,
             )
@@ -468,55 +513,15 @@
       </div>
 
       <div class="notice">
-        <strong>Record note:</strong> ${esc(row.name)} records no token on DefiLlama (${esc(DATA.as_of)}).${row.sibling_token ? ` Sibling ${esc(row.sibling_token)} trades.` : ''} Implied value is a model estimate, not a launch prediction.
+        <strong>Record note:</strong> ${esc(row.name)} records no token on DefiLlama (${esc(DATA.as_of)}).${row.sibling_token ? ` Sibling ${esc(row.sibling_token)} trades.` : ''} Implied FDV is a Huber size-curve estimate, not a launch prediction.
       </div>
     </aside>`;
   }
 
   function renderLiveTable() {
     const q = state.search.trim().toLowerCase();
-    const filtered = DATA.live.filter((p) => {
-      if (state.category !== 'ALL' && (p.category || 'Uncategorized') !== state.category) return false;
-      if (state.chain !== 'ALL' && !(p.chains || []).includes(state.chain)) return false;
-      if (q && !`${p.name} ${p.symbol || ''} ${p.category || ''} ${p.chains.join(' ')}`.toLowerCase().includes(q)) return false;
-      return true;
-    });
-
-    return `<div class="table-card"><div class="table-wrap"><table>
-      <thead><tr>
-        <th>#</th>
-        <th>Live-Token Protocol</th>
-        <th class="num">TVL</th>
-        <th class="num">Market Cap</th>
-        <th class="num">MCap / TVL</th>
-        <th class="num">7d Change</th>
-      </tr></thead>
-      <tbody>
-        ${
-          filtered.length === 0
-            ? '<tr><td colspan="6" class="empty-state">No live-token peers match current filters.</td></tr>'
-            : filtered
-                .map(
-                  (p, i) => `<tr>
-                    <td class="rank-cell">${i + 1}</td>
-                    <td>
-                      <div class="proto-name">${esc(p.name)} <span class="badge badge-live">${esc(p.symbol || 'LIVE')}</span></div>
-                      <div class="proto-meta"><span>${esc(p.category || 'Uncategorized')}</span>${p.chains.slice(0, 3).map((c) => `<span class="chain-pill">${esc(c)}</span>`).join('')}</div>
-                    </td>
-                    <td class="num">${fmtUsd(p.tvl_usd)}</td>
-                    <td class="num" style="color:#fff;font-weight:700">${fmtUsd(p.mcap_usd)}</td>
-                    <td class="num" style="color:var(--emerald);font-weight:700">${p.mcap_tvl_ratio.toFixed(2)}x</td>
-                    <td class="num">${
-                      p.change_7d === null
-                        ? '<span class="delta-flat">—</span>'
-                        : `<span class="${p.change_7d >= 0 ? 'delta-pos' : 'delta-neg'}">${fmtPct(p.change_7d)}</span>`
-                    }</td>
-                  </tr>`,
-                )
-                .join('')
-        }
-      </tbody>
-    </table></div></div>`;
+    const filtered = DATA.live.filter((p) => (state.category === 'ALL' || (p.category || 'Uncategorized') === state.category) && (state.chain === 'ALL' || (p.chains || []).includes(state.chain)) && (!q || `${p.name} ${p.symbol || ''} ${p.category || ''} ${p.chains.join(' ')}`.toLowerCase().includes(q)));
+    return `<div class="table-card"><div class="table-wrap"><table><thead><tr><th>#</th><th>Live-Token Protocol</th><th class="num">TVL</th><th class="num">Market Cap</th><th class="num">MCap / TVL</th><th class="num">7d Change</th></tr></thead><tbody>${filtered.length === 0 ? '<tr><td colspan="6" class="empty-state">No live-token peers match current filters.</td></tr>' : filtered.map((p, i) => `<tr><td class="rank-cell">${i + 1}</td><td><div class="proto-name">${esc(p.name)} <span class="badge badge-live">${esc(p.symbol || 'LIVE')}</span></div><div class="proto-meta"><span>${esc(p.category || 'Uncategorized')}</span>${p.chains.slice(0, 3).map((c) => `<span class="chain-pill">${esc(c)}</span>`).join('')}</div></td><td class="num">${fmtUsd(p.tvl_usd)}</td><td class="num" style="color:#fff;font-weight:700">${fmtUsd(p.mcap_usd)}</td><td class="num" style="color:var(--emerald);font-weight:700">${p.mcap_tvl_ratio.toFixed(2)}x</td><td class="num">${p.change_7d === null ? '<span class="delta-flat">—</span>' : `<span class="${p.change_7d >= 0 ? 'delta-pos' : 'delta-neg'}">${fmtPct(p.change_7d)}</span>`}</td></tr>`).join('')}</tbody></table></div></div>`;
   }
 
   function renderPreTokenTable(rows, maxImplied) {
@@ -583,13 +588,12 @@
   }
 
   function render() {
-    const { board, cal } = recomputeBoard();
+    const { board, fit } = recomputeBoard();
     const opts = getUniqueOptions(board);
     const filtered = state.scope === 'live' ? [] : sortRows(filterPreTokenRows(board));
     const maxImplied = board[0]?.implied_value_usd || 1;
     const totalImplied = board.reduce((s, r) => s + r.implied_value_usd, 0);
     const totalAirdrop = board.reduce((s, r) => s + r.airdrop_pool_usd, 0);
-    const topMover = [...board].filter((r) => r.change_7d !== null).sort((a, b) => b.change_7d - a.change_7d)[0];
     const selectedRow = state.selectedSlug ? board.find((r) => r.slug === state.selectedSlug) || null : null;
 
     const chips = [];
@@ -608,13 +612,13 @@
           <div class="brand-mark">${renderLogoSvg()}</div>
           <div>
             <h1>TokenLaunch Radar</h1>
-            <div class="brand-sub">Empirical pre-token launch valuations &amp; concrete farming playbooks · DefiLlama snapshot ${esc(DATA.as_of)}</div>
+            <div class="brand-sub">Huber log-log size-curve valuations &amp; concrete farming playbooks · DefiLlama ${esc(DATA.as_of)}</div>
           </div>
         </div>
         <div class="topbar-right">
           <span class="meta-pill"><span class="dot-live"></span><strong>${DATA.watchlist_size}/${DATA.watchlist_size}</strong> Watchlist</span>
-          <span class="meta-pill">Calibrated on <strong>${DATA.live_peer_count}</strong> live peers</span>
-          <button class="btn ${state.sandboxOpen ? 'btn-accent' : ''}" data-action="toggle-sandbox">${state.sandboxOpen ? 'Hide' : 'Tune'} Model Sandbox</button>
+          <span class="meta-pill">Huber <strong>n=${fit.peer_count}</strong> · LOOCV R² <strong>${DATA.fit.loocv_log_r2 >= 0 ? '+' : ''}${DATA.fit.loocv_log_r2.toFixed(3)}</strong></span>
+          <button class="btn ${state.sandboxOpen ? 'btn-accent' : ''}" data-action="toggle-sandbox">${state.sandboxOpen ? 'Hide' : 'Tune'} Huber Sandbox</button>
         </div>
       </header>
 
@@ -625,55 +629,53 @@
           <div class="kpi-sub">${DATA.watchlist_size} Watchlist (≥$50M) + ${DATA.early_size} Early Radar</div>
         </div>
         <div class="kpi-card" style="--kpi-accent:var(--emerald)">
-          <div class="kpi-label">Total Implied Launch Value</div>
+          <div class="kpi-label">Total Implied FDV</div>
           <div class="kpi-val">${fmtUsd(totalImplied)}</div>
           <div class="kpi-sub">Est. ${state.cfg.airdrop_alloc_pct}% Airdrop Pool: ${fmtUsd(totalAirdrop)}</div>
         </div>
         <div class="kpi-card" style="--kpi-accent:var(--amber)">
-          <div class="kpi-label">Live Comp Median</div>
-          <div class="kpi-val">${DATA.global_comp_median.toFixed(2)}x</div>
-          <div class="kpi-sub">Empirical Bayes shrunk by category</div>
+          <div class="kpi-label">Fitted Size Curve</div>
+          <div class="kpi-val">TVL^${fit.beta_tvl.toFixed(2)}</div>
+          <div class="kpi-sub">α=${fit.intercept.toFixed(2)} · β_7d=${fit.beta_growth >= 0 ? '+' : ''}${fit.beta_growth.toFixed(2)} · β_age=+${fit.beta_age.toFixed(2)}</div>
+        </div>
+        <div class="kpi-card" style="--kpi-accent:var(--emerald)">
+          <div class="kpi-label">LOOCV Validation</div>
+          <div class="kpi-val">${DATA.fit.loocv_mdape_pct.toFixed(1)}% MdAPE</div>
+          <div class="kpi-sub">Log-R² ${DATA.fit.loocv_log_r2 >= 0 ? '+' : ''}${DATA.fit.loocv_log_r2.toFixed(3)} vs ${DATA.fit.linear_log_r2.toFixed(3)} linear</div>
         </div>
         <div class="kpi-card" style="--kpi-accent:var(--violet)">
           <div class="kpi-label">Non-Candidates Filtered</div>
           <div class="kpi-val">${totalExcluded}</div>
-          <div class="kpi-sub">${DATA.excluded_derivatives} derivatives + ${DATA.excluded_live_siblings || 0} live-token siblings</div>
-        </div>
-        <div class="kpi-card" style="--kpi-accent:var(--emerald)">
-          <div class="kpi-label">Top 7d Momentum</div>
-          <div class="kpi-val">${topMover ? fmtPct(topMover.change_7d) : '—'}</div>
-          <div class="kpi-sub">${topMover ? esc(topMover.name) + ' · TVL ' + fmtUsd(topMover.tvl_usd) : 'No 7d signal'}</div>
+          <div class="kpi-sub">${DATA.excluded_derivatives} derivatives + ${DATA.excluded_live_siblings || 0} live siblings</div>
         </div>
       </section>
 
-      ${state.scope !== 'live' && !selectedRow && !state.sandboxOpen ? renderMethodRibbon(board) : ''}
-
       ${
         state.sandboxOpen
-          ? `<section class="sandbox" aria-label="Interactive valuation model sandbox">
+          ? `<section class="sandbox" aria-label="Interactive Huber regression sandbox">
               <div class="sandbox-head">
-                <div class="sandbox-formula">Implied = TVL × CatComp(n) × (1 + clamp(7d) × w_g) × Maturity(age) × ChainReach</div>
-                <button class="btn btn-ghost" data-action="reset-model">Reset Defaults</button>
+                <div class="sandbox-formula">log₁₀(FDV) = ${fit.intercept.toFixed(2)} + ${fit.beta_tvl.toFixed(2)}·log₁₀(TVL) + ${fit.beta_growth.toFixed(2)}·g₇d + ${fit.beta_age.toFixed(2)}·log₁₀(age) + γ_cat</div>
+                <button class="btn btn-ghost" data-action="reset-model">Reset Fitted Defaults</button>
               </div>
               <div class="sandbox-grid">
                 <div class="slider-box">
-                  <label><span>7d Growth Weight</span><strong>${state.cfg.growth_weight.toFixed(2)}</strong></label>
-                  <input type="range" min="0" max="1" step="0.05" value="${state.cfg.growth_weight}" data-cfg="growth_weight">
+                  <label><span>Huber Outlier Threshold (δ)</span><strong>${state.cfg.huber_delta.toFixed(2)}</strong></label>
+                  <input type="range" min="0.2" max="0.9" step="0.05" value="${state.cfg.huber_delta}" data-cfg="huber_delta">
                 </div>
                 <div class="slider-box">
-                  <label><span>Maturity Floor</span><strong>${state.cfg.maturity_floor.toFixed(2)}x</strong></label>
-                  <input type="range" min="0.4" max="0.9" step="0.05" value="${state.cfg.maturity_floor}" data-cfg="maturity_floor">
+                  <label><span>Category Shrinkage (k)</span><strong>${state.cfg.shrinkage_k}</strong></label>
+                  <input type="range" min="2" max="20" step="1" value="${state.cfg.shrinkage_k}" data-cfg="shrinkage_k">
                 </div>
                 <div class="slider-box">
-                  <label><span>Multi-Chain Bonus / Chain</span><strong>+${(state.cfg.chain_bonus_per_extra * 100).toFixed(0)}%</strong></label>
-                  <input type="range" min="0" max="0.08" step="0.01" value="${state.cfg.chain_bonus_per_extra}" data-cfg="chain_bonus_per_extra">
+                  <label><span>Slope Ridge Penalty (λ)</span><strong>${state.cfg.ridge_slope.toFixed(2)}</strong></label>
+                  <input type="range" min="0.05" max="2" step="0.05" value="${state.cfg.ridge_slope}" data-cfg="ridge_slope">
                 </div>
                 <div class="slider-box">
                   <label><span>Airdrop Allocation Est.</span><strong>${state.cfg.airdrop_alloc_pct}%</strong></label>
                   <input type="range" min="5" max="20" step="1" value="${state.cfg.airdrop_alloc_pct}" data-cfg="airdrop_alloc_pct">
                 </div>
               </div>
-              ${renderScatterSvg(board, filtered, cal.globalMedian)}
+              ${renderScatterSvg(board, filtered, fit)}
             </section>`
           : ''
       }
@@ -724,7 +726,7 @@
 
       <main class="workspace ${selectedRow && state.scope !== 'live' ? 'has-drawer' : ''}">
         ${state.scope === 'live' ? renderLiveTable() : renderPreTokenTable(filtered, maxImplied)}
-        ${state.scope !== 'live' ? renderDrawer(selectedRow, cal) : ''}
+        ${state.scope !== 'live' ? renderDrawer(selectedRow, fit) : ''}
       </main>
 
       <footer class="footer-note">
@@ -762,14 +764,6 @@
       el.addEventListener('click', () => {
         const slug = el.getAttribute('data-slug');
         state.selectedSlug = state.selectedSlug === slug ? null : slug;
-        render();
-      });
-    });
-
-    ROOT.querySelectorAll('[data-cat-pick]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const cat = el.getAttribute('data-cat-pick');
-        state.category = state.category === cat ? 'ALL' : cat;
         render();
       });
     });

@@ -35,40 +35,41 @@ export interface CategoryComp {
 }
 
 export interface ModelConfig {
+  huber_delta: number;
   shrinkage_k: number;
-  multiple_min: number;
-  multiple_max: number;
-  growth_weight: number;
+  ridge_slope: number;
   growth_floor: number;
   growth_cap: number;
-  maturity_floor: number;
-  maturity_range: number;
-  maturity_days: number;
   unknown_age_days: number;
-  chain_bonus_per_extra: number;
-  chain_bonus_cap_extra: number;
   airdrop_alloc_pct: number;
-  global_fallback_multiple: number;
 }
 
 export const DEFAULT_MODEL: ModelConfig = {
-  shrinkage_k: 6,
-  multiple_min: 0.12,
-  multiple_max: 0.65,
-  growth_weight: 0.45,
-  growth_floor: -50,
-  growth_cap: 120,
-  maturity_floor: 0.65,
-  maturity_range: 0.35,
-  maturity_days: 1095,
+  huber_delta: 0.45,
+  shrinkage_k: 8,
+  ridge_slope: 0.5,
+  growth_floor: -40,
+  growth_cap: 80,
   unknown_age_days: 365,
-  chain_bonus_per_extra: 0.04,
-  chain_bonus_cap_extra: 5,
   airdrop_alloc_pct: 10,
-  global_fallback_multiple: 0.25,
 };
 
-export const MODEL_VERSION = 'empirical-comp-v3.0';
+export const MODEL_VERSION = 'huber-size-curve-v4.0';
+
+export interface FittedRegression {
+  peer_count: number;
+  intercept: number;
+  beta_tvl: number;
+  beta_growth: number;
+  beta_age: number;
+  loocv_mdape_pct: number;
+  linear_mdape_pct: number;
+  loocv_log_r2: number;
+  linear_log_r2: number;
+  residual_bear_mult: number;
+  residual_bull_mult: number;
+  global_linear_median: number;
+}
 
 export interface FarmStepDetail {
   phase: string;
@@ -114,14 +115,12 @@ export interface BoardRow {
   confidence_score: number;
   sibling_token: string | null;
   model: {
-    category_multiple: number;
+    size_curve_usd: number;
+    category_adj_mult: number;
     category_peers: number;
-    bear_ratio: number;
-    bull_ratio: number;
     growth_pct: number;
     growth_multiplier: number;
-    maturity_multiplier: number;
-    chain_multiplier: number;
+    age_multiplier: number;
     effective_multiple: number;
     age_days: number | null;
   };
@@ -148,16 +147,13 @@ export interface RadarRow {
   confidence_grade: 'A' | 'B' | 'C';
   confidence_score: number;
   sibling_token: string | null;
-  category_multiple: number;
+  size_curve_usd: number;
+  category_adj_mult: number;
   category_peers: number;
-  bear_ratio: number;
-  bull_ratio: number;
   growth_multiplier: number;
-  maturity_multiplier: number;
-  chain_multiplier: number;
+  age_multiplier: number;
   effective_multiple: number;
   farm_summary: FarmSummary;
-  farm_steps: FarmStepDetail[];
 }
 
 export interface LiveCompRow {
@@ -169,7 +165,10 @@ export interface LiveCompRow {
   mcap_usd: number;
   mcap_tvl_ratio: number;
   change_7d: number | null;
+  listed_at: string | null;
+  age_days: number | null;
   symbol: string | null;
+  in_fit: boolean;
 }
 
 export interface RadarPayload {
@@ -178,7 +177,7 @@ export interface RadarPayload {
   floor_usd: number;
   model_version: string;
   model: ModelConfig;
-  global_comp_median: number;
+  fit: FittedRegression;
   live_peer_count: number;
   total_snapshot_protocols: number;
   watchlist_size: number;
@@ -272,117 +271,223 @@ export function isCleanCandidate(p: SnapshotProtocol, liveStems?: Map<string, st
   return true;
 }
 
-/** Calibrate category MCap/TVL multiples and empirical IQR bands directly from live-token peers. */
-export function calibrateCategoryMultiples(
-  protocols: SnapshotProtocol[],
-  cfg: ModelConfig,
-): { globalMedian: number; livePeerCount: number; comps: Record<string, CategoryComp> } {
-  const allRatios: number[] = [];
-  const byCat = new Map<string, number[]>();
+function solveWeightedRidge(X: number[][], y: number[], w: number[], ridges: number[]): number[] {
+  const m = X[0]!.length;
+  const A: number[][] = Array.from({ length: m }, () => new Array<number>(m).fill(0));
+  const b: number[] = new Array<number>(m).fill(0);
+  for (let i = 0; i < X.length; i++) {
+    const wi = w[i]!;
+    const xi = X[i]!;
+    for (let j = 0; j < m; j++) {
+      b[j] = b[j]! + wi * xi[j]! * y[i]!;
+      for (let k = 0; k < m; k++) A[j]![k] = A[j]![k]! + wi * xi[j]! * xi[k]!;
+    }
+  }
+  for (let j = 0; j < m; j++) A[j]![j] = A[j]![j]! + ridges[j]!;
+  for (let i = 0; i < m; i++) {
+    let piv = i;
+    for (let r = i + 1; r < m; r++) {
+      if (Math.abs(A[r]![i]!) > Math.abs(A[piv]![i]!)) piv = r;
+    }
+    [A[i], A[piv]] = [A[piv]!, A[i]!];
+    [b[i], b[piv]] = [b[piv]!, b[i]!];
+    const d = A[i]![i]! || 1e-12;
+    for (let k = i; k < m; k++) A[i]![k] = A[i]![k]! / d;
+    b[i] = b[i]! / d;
+    for (let r = 0; r < m; r++) {
+      if (r === i) continue;
+      const f = A[r]![i]!;
+      for (let k = i; k < m; k++) A[r]![k] = A[r]![k]! - f * A[i]![k]!;
+      b[r] = b[r]! - f * b[i]!;
+    }
+  }
+  return b;
+}
 
+function designRow(
+  tvlUsd: number,
+  change7d: number | null,
+  age: number | null,
+  cfg: ModelConfig,
+): [number, number, number, number] {
+  const xTvl = Math.log10(Math.max(tvlUsd, 1));
+  const rawG = typeof change7d === 'number' && Number.isFinite(change7d) ? change7d : 0;
+  const g7 = clamp(rawG, cfg.growth_floor, cfg.growth_cap) / 100;
+  const ageDaysVal = age ?? cfg.unknown_age_days;
+  const xAge = Math.log10(Math.max(ageDaysVal, 14) / 365);
+  return [1, xTvl, g7, xAge];
+}
+
+/** Deduplicate clean DeFi live-token peers (excluding CEX, bridges, LSTs, and versioned pools). */
+export function selectCalibrationPeers(protocols: SnapshotProtocol[]): SnapshotProtocol[] {
+  const byToken = new Map<string, SnapshotProtocol>();
   for (const p of protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
-    if (p.category === 'CEX') continue;
-    const ratio = clamp(p.mcap_usd / p.tvl_usd, 0.05, 1.2);
-    allRatios.push(ratio);
-    const cat = p.category ?? 'Uncategorized';
+    if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) continue;
+    if (VERSIONED_RE.test(p.name)) continue;
+    const key = (p.symbol ?? p.gecko_id ?? p.slug).toUpperCase();
+    const prev = byToken.get(key);
+    if (!prev || p.tvl_usd > prev.tvl_usd) byToken.set(key, p);
+  }
+  return [...byToken.values()].sort((a, b) => (a.slug < b.slug ? -1 : 1));
+}
+
+function fitHuberCore(
+  peers: { tvl_usd: number; mcap_usd: number; change_7d: number | null; age_days: number | null; category: string | null }[],
+  cfg: ModelConfig,
+): { coef: number[]; catAdj: Record<string, number>; catCounts: Record<string, number> } {
+  if (peers.length < 5) {
+    return { coef: [3.5, 0.5, 0.25, 0.05], catAdj: {}, catCounts: {} };
+  }
+  const X = peers.map((p) => designRow(p.tvl_usd, p.change_7d, p.age_days, cfg));
+  const y = peers.map((p) => Math.log10(p.mcap_usd));
+  const ridges = [0, 0.01, cfg.ridge_slope, cfg.ridge_slope];
+  let w = new Array<number>(peers.length).fill(1);
+  let coef = solveWeightedRidge(X, y, w, ridges);
+  for (let it = 0; it < 25; it++) {
+    for (let i = 0; i < peers.length; i++) {
+      const pred = X[i]![0]! * coef[0]! + X[i]![1]! * coef[1]! + X[i]![2]! * coef[2]! + X[i]![3]! * coef[3]!;
+      const r = Math.abs(y[i]! - pred);
+      w[i] = r <= cfg.huber_delta ? 1 : cfg.huber_delta / r;
+    }
+    coef = solveWeightedRidge(X, y, w, ridges);
+  }
+  const byCat = new Map<string, number[]>();
+  for (let i = 0; i < peers.length; i++) {
+    const pred = X[i]![0]! * coef[0]! + X[i]![1]! * coef[1]! + X[i]![2]! * coef[2]! + X[i]![3]! * coef[3]!;
+    const res = y[i]! - pred;
+    const cat = peers[i]!.category ?? 'Uncategorized';
     const arr = byCat.get(cat) ?? [];
-    arr.push(ratio);
+    arr.push(res);
     byCat.set(cat, arr);
   }
+  const catAdj: Record<string, number> = {};
+  const catCounts: Record<string, number> = {};
+  for (const [cat, arr] of byCat.entries()) {
+    arr.sort((a, b) => a - b);
+    const n = arr.length;
+    catCounts[cat] = n;
+    catAdj[cat] = (n / (n + cfg.shrinkage_k)) * quantile(arr, 0.5);
+  }
+  return { coef, catAdj, catCounts };
+}
 
-  allRatios.sort((a, b) => a - b);
-  const globalMedian =
-    allRatios.length > 0
-      ? clamp(quantile(allRatios, 0.5), cfg.multiple_min, cfg.multiple_max)
-      : cfg.global_fallback_multiple;
-  const globalP25 = allRatios.length > 0 ? quantile(allRatios, 0.25) : globalMedian * 0.65;
-  const globalP75 = allRatios.length > 0 ? quantile(allRatios, 0.75) : globalMedian * 1.45;
-  const globalBearRatio = clamp(globalP25 / Math.max(globalMedian, 0.05), 0.50, 0.80);
-  const globalBullRatio = clamp(globalP75 / Math.max(globalMedian, 0.05), 1.25, 1.90);
+/** Fit Huber IRLS log-log size curve and validate out-of-sample via Leave-One-Out Cross-Validation. */
+export function fitHuberSizeCurve(
+  protocols: SnapshotProtocol[],
+  asOf: string,
+  cfg: ModelConfig,
+): { fit: FittedRegression; comps: Record<string, CategoryComp>; catAdj: Record<string, number>; fitSlugs: Set<string> } {
+  const calPeers = selectCalibrationPeers(protocols);
+  const fitSlugs = new Set(calPeers.map((p) => p.slug));
+  const peerRows = calPeers.map((p) => ({
+    tvl_usd: p.tvl_usd,
+    mcap_usd: p.mcap_usd!,
+    change_7d: p.change_7d,
+    age_days: ageDays(asOf, p.listed_at),
+    category: p.category,
+  }));
+
+  const full = fitHuberCore(peerRows, cfg);
+  const ratios = peerRows.map((p) => p.mcap_usd / p.tvl_usd).sort((a, b) => a - b);
+  const globalLinearMedian = ratios.length > 0 ? quantile(ratios, 0.5) : 0.25;
+
+  // Leave-One-Out Cross-Validation (LOOCV) vs flat linear median baseline
+  const apeHuber: number[] = [];
+  const apeLinear: number[] = [];
+  const logErrs: number[] = [];
+  const yMean = peerRows.length > 0 ? peerRows.reduce((s, p) => s + Math.log10(p.mcap_usd), 0) / peerRows.length : 7;
+  let ssTot = 0;
+  let ssResHuber = 0;
+  let ssResLin = 0;
+
+  for (let i = 0; i < peerRows.length; i++) {
+    const train = peerRows.filter((_, j) => j !== i);
+    const test = peerRows[i]!;
+    const sub = fitHuberCore(train, cfg);
+    const x = designRow(test.tvl_usd, test.change_7d, test.age_days, cfg);
+    const lp = x[0] * sub.coef[0]! + x[1] * sub.coef[1]! + x[2] * sub.coef[2]! + x[3] * sub.coef[3]! + (sub.catAdj[test.category ?? 'Uncategorized'] ?? 0);
+    const predH = Math.pow(10, lp);
+    const predL = test.tvl_usd * globalLinearMedian;
+    apeHuber.push(Math.abs(predH - test.mcap_usd) / test.mcap_usd);
+    apeLinear.push(Math.abs(predL - test.mcap_usd) / test.mcap_usd);
+    const yt = Math.log10(test.mcap_usd);
+    ssTot += (yt - yMean) ** 2;
+    ssResHuber += (yt - lp) ** 2;
+    ssResLin += (yt - Math.log10(Math.max(predL, 1))) ** 2;
+    logErrs.push(yt - lp);
+  }
+
+  apeHuber.sort((a, b) => a - b);
+  apeLinear.sort((a, b) => a - b);
+  logErrs.sort((a, b) => a - b);
+
+  const bearMult = logErrs.length > 0 ? clamp(Math.pow(10, quantile(logErrs, 0.25)), 0.25, 0.75) : 0.45;
+  const bullMult = logErrs.length > 0 ? clamp(Math.pow(10, quantile(logErrs, 0.75)), 1.4, 3.8) : 2.2;
+
+  const fit: FittedRegression = {
+    peer_count: peerRows.length,
+    intercept: round4(full.coef[0]!),
+    beta_tvl: round4(full.coef[1]!),
+    beta_growth: round4(full.coef[2]!),
+    beta_age: round4(full.coef[3]!),
+    loocv_mdape_pct: Math.round(quantile(apeHuber, 0.5) * 1000) / 10,
+    linear_mdape_pct: Math.round(quantile(apeLinear, 0.5) * 1000) / 10,
+    loocv_log_r2: ssTot > 0 ? round4(1 - ssResHuber / ssTot) : 0,
+    linear_log_r2: ssTot > 0 ? round4(1 - ssResLin / ssTot) : 0,
+    residual_bear_mult: round4(bearMult),
+    residual_bull_mult: round4(bullMult),
+    global_linear_median: round4(globalLinearMedian),
+  };
 
   const comps: Record<string, CategoryComp> = {};
   const allCats = new Set<string>(protocols.map((p) => p.category ?? 'Uncategorized'));
-
   for (const cat of [...allCats].sort()) {
-    const arr = byCat.get(cat) ?? [];
-    arr.sort((a, b) => a - b);
-    const n = arr.length;
-    if (n === 0) {
-      comps[cat] = {
-        category: cat,
-        peer_count: 0,
-        raw_median: null,
-        p25: null,
-        p75: null,
-        calibrated_multiple: round4(globalMedian),
-        bear_ratio: round4(globalBearRatio),
-        bull_ratio: round4(globalBullRatio),
-      };
-    } else {
-      const rawMed = quantile(arr, 0.5);
-      const p25 = quantile(arr, 0.25);
-      const p75 = quantile(arr, 0.75);
-      const weight = n / (n + cfg.shrinkage_k);
-      const blended = clamp(weight * rawMed + (1 - weight) * globalMedian, cfg.multiple_min, cfg.multiple_max);
-      const catBear = n >= 3 ? clamp(p25 / Math.max(rawMed, 0.05), 0.45, 0.85) : globalBearRatio;
-      const catBull = n >= 3 ? clamp(p75 / Math.max(rawMed, 0.05), 1.20, 2.10) : globalBullRatio;
-      const iqrWeight = n >= 3 ? n / (n + 4) : 0;
-      const bearRatio = clamp(iqrWeight * catBear + (1 - iqrWeight) * globalBearRatio, 0.45, 0.85);
-      const bullRatio = clamp(iqrWeight * catBull + (1 - iqrWeight) * globalBullRatio, 1.20, 2.10);
-      comps[cat] = {
-        category: cat,
-        peer_count: n,
-        raw_median: round4(rawMed),
-        p25: round4(p25),
-        p75: round4(p75),
-        calibrated_multiple: round4(blended),
-        bear_ratio: round4(bearRatio),
-        bull_ratio: round4(bullRatio),
-      };
-    }
+    const n = full.catCounts[cat] ?? 0;
+    const adj = full.catAdj[cat] ?? 0;
+    comps[cat] = {
+      category: cat,
+      peer_count: n,
+      raw_median: n > 0 ? round4(Math.pow(10, adj)) : null,
+      p25: null,
+      p75: null,
+      calibrated_multiple: round4(Math.pow(10, adj)),
+      bear_ratio: round4(bearMult),
+      bull_ratio: round4(bullMult),
+    };
   }
 
-  return { globalMedian: round4(globalMedian), livePeerCount: allRatios.length, comps };
+  return { fit, comps, catAdj: full.catAdj, fitSlugs };
 }
 
-/** Score a single pre-token protocol using empirical category comps, momentum, maturity, and chain reach. */
+/** Score a single pre-token protocol using the empirically fitted Huber log-log size curve. */
 export function computeImpliedValue(
   p: SnapshotProtocol,
   asOf: string,
   floorUsd: number,
+  fit: FittedRegression,
+  catAdj: Record<string, number>,
   comps: Record<string, CategoryComp>,
-  globalMedian: number,
   cfg: ModelConfig,
 ) {
   const catKey = p.category ?? 'Uncategorized';
-  const comp = comps[catKey];
-  const categoryMultiple = comp ? comp.calibrated_multiple : globalMedian;
-  const categoryPeers = comp ? comp.peer_count : 0;
-  const bearRatio = comp ? comp.bear_ratio : 0.65;
-  const bullRatio = comp ? comp.bull_ratio : 1.45;
-
-  const rawGrowth = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0;
-  const growthPct = clamp(rawGrowth, cfg.growth_floor, cfg.growth_cap);
-  const growthMult = 1 + (growthPct / 100) * cfg.growth_weight;
-
   const age = ageDays(asOf, p.listed_at);
-  const ageForModel = age ?? cfg.unknown_age_days;
-  const maturityMult =
-    cfg.maturity_floor + (clamp(ageForModel, 0, cfg.maturity_days) / cfg.maturity_days) * cfg.maturity_range;
+  const x = designRow(p.tvl_usd, p.change_7d, age, cfg);
+  const logSizeCurve = fit.intercept + fit.beta_tvl * x[1];
+  const logGrowth = fit.beta_growth * x[2];
+  const logAge = fit.beta_age * x[3];
+  const logCat = catAdj[catKey] ?? 0;
 
-  const extraChains = clamp(Math.max(p.chains.length - 1, 0), 0, cfg.chain_bonus_cap_extra);
-  const chainMult = 1 + extraChains * cfg.chain_bonus_per_extra;
-
-  const effectiveMultiple = categoryMultiple * growthMult * maturityMult * chainMult;
-  const implied = Math.max(1, Math.round(p.tvl_usd * effectiveMultiple));
-  const bear = Math.max(1, Math.round(implied * bearRatio));
-  const bull = Math.max(1, Math.round(implied * bullRatio));
+  const sizeCurveUsd = Math.max(1, Math.round(Math.pow(10, logSizeCurve)));
+  const implied = Math.max(1, Math.round(Math.pow(10, logSizeCurve + logGrowth + logAge + logCat)));
+  const bear = Math.max(1, Math.round(implied * fit.residual_bear_mult));
+  const bull = Math.max(1, Math.round(implied * fit.residual_bull_mult));
   const airdropPool = Math.max(1, Math.round(implied * (cfg.airdrop_alloc_pct / 100)));
   const estYieldPer1k = p.tvl_usd > 0 ? Math.round((airdropPool / p.tvl_usd) * 1000) : 0;
 
+  const categoryPeers = comps[catKey]?.peer_count ?? 0;
   let confScore = 0;
-  confScore += categoryPeers >= 10 ? 35 : categoryPeers >= 3 ? 24 : categoryPeers >= 1 ? 14 : 6;
+  confScore += categoryPeers >= 8 ? 35 : categoryPeers >= 3 ? 25 : categoryPeers >= 1 ? 15 : 8;
   confScore += age !== null ? 25 : 6;
   confScore += p.change_7d !== null ? 20 : 6;
   confScore += p.tvl_usd >= floorUsd ? 20 : p.tvl_usd >= 20_000_000 ? 14 : 8;
@@ -396,15 +501,13 @@ export function computeImpliedValue(
     estYieldPer1k,
     confidenceGrade,
     confidenceScore: confScore,
-    categoryMultiple: round4(categoryMultiple),
+    sizeCurveUsd,
+    categoryAdjMult: round4(Math.pow(10, logCat)),
     categoryPeers,
-    bearRatio: round4(bearRatio),
-    bullRatio: round4(bullRatio),
-    growthPct: round4(growthPct),
-    growthMult: round4(growthMult),
-    maturityMult: round4(maturityMult),
-    chainMult: round4(chainMult),
-    effectiveMultiple: round4(effectiveMultiple),
+    growthPct: round4(x[2] * 100),
+    growthMult: round4(Math.pow(10, logGrowth)),
+    ageMult: round4(Math.pow(10, logAge)),
+    effectiveMultiple: round4(implied / Math.max(p.tvl_usd, 1)),
     age,
   };
 }
@@ -613,16 +716,14 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watchlistSet = new Set(snapshot.watchlist);
   const liveStems = buildLiveBrandStems(snapshot.protocols);
-  const { globalMedian, livePeerCount, comps } = calibrateCategoryMultiples(snapshot.protocols, cfg);
+  const { fit, comps, catAdj, fitSlugs } = fitHuberSizeCurve(snapshot.protocols, snapshot.as_of, cfg);
 
   const chosen = new Map<string, SnapshotProtocol>();
-  // 1. Watchlist floor: 100% coverage guaranteed.
   for (const slug of snapshot.watchlist) {
     const p = bySlug.get(slug);
     if (p) chosen.set(slug, p);
   }
 
-  // 2. Clean pre-token early radar candidates (no wrapped/staked/bridged/exchange/versioned/live-sibling pools).
   const cleanEarly = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isCleanCandidate(p, liveStems))
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
@@ -632,7 +733,6 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     chosen.set(p.slug, p);
   }
 
-  // Fallback only if a snapshot had fewer than 100 clean rows.
   if (chosen.size < 100) {
     const fallback = snapshot.protocols
       .filter((p) => !chosen.has(p.slug) && isPreToken(p) && p.category !== 'CEX' && !VERSIONED_RE.test(p.name))
@@ -649,7 +749,7 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
   ).length;
 
   const scored = [...chosen.values()].map((p) => {
-    const val = computeImpliedValue(p, snapshot.as_of, snapshot.floor_usd, comps, globalMedian, cfg);
+    const val = computeImpliedValue(p, snapshot.as_of, snapshot.floor_usd, fit, catAdj, comps, cfg);
     const siblingToken = findLiveSibling(p, liveStems);
     const farm = buildFarmPlan(p, val.age, val.estYieldPer1k, siblingToken);
     return { p, val, farm, siblingToken };
@@ -681,14 +781,12 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     confidence_score: item.val.confidenceScore,
     sibling_token: item.siblingToken,
     model: {
-      category_multiple: item.val.categoryMultiple,
+      size_curve_usd: item.val.sizeCurveUsd,
+      category_adj_mult: item.val.categoryAdjMult,
       category_peers: item.val.categoryPeers,
-      bear_ratio: item.val.bearRatio,
-      bull_ratio: item.val.bullRatio,
       growth_pct: item.val.growthPct,
       growth_multiplier: item.val.growthMult,
-      maturity_multiplier: item.val.maturityMult,
-      chain_multiplier: item.val.chainMult,
+      age_multiplier: item.val.ageMult,
       effective_multiple: item.val.effectiveMultiple,
       age_days: item.val.age,
     },
@@ -708,10 +806,13 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
       mcap_usd: p.mcap_usd!,
       mcap_tvl_ratio: round4(p.mcap_usd! / p.tvl_usd),
       change_7d: p.change_7d,
+      listed_at: p.listed_at,
+      age_days: ageDays(snapshot.as_of, p.listed_at),
       symbol: p.symbol,
+      in_fit: fitSlugs.has(p.slug),
     }));
 
-  const rows: RadarRow[] = board.map((r, i) => ({
+  const rows: RadarRow[] = board.map((r) => ({
     rank: r.rank,
     slug: r.slug,
     name: r.name,
@@ -730,16 +831,13 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     confidence_grade: r.confidence_grade,
     confidence_score: r.confidence_score,
     sibling_token: r.sibling_token,
-    category_multiple: r.model.category_multiple,
+    size_curve_usd: r.model.size_curve_usd,
+    category_adj_mult: r.model.category_adj_mult,
     category_peers: r.model.category_peers,
-    bear_ratio: r.model.bear_ratio,
-    bull_ratio: r.model.bull_ratio,
     growth_multiplier: r.model.growth_multiplier,
-    maturity_multiplier: r.model.maturity_multiplier,
-    chain_multiplier: r.model.chain_multiplier,
+    age_multiplier: r.model.age_multiplier,
     effective_multiple: r.model.effective_multiple,
     farm_summary: r.farm_summary,
-    farm_steps: scored[i]!.farm.steps,
   }));
 
   const earlyCount = board.filter((r) => r.tier === 'early').length;
@@ -752,8 +850,8 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
       floor_usd: snapshot.floor_usd,
       model_version: MODEL_VERSION,
       model: cfg,
-      global_comp_median: globalMedian,
-      live_peer_count: livePeerCount,
+      fit,
+      live_peer_count: fit.peer_count,
       total_snapshot_protocols: snapshot.protocols.length,
       watchlist_size: snapshot.watchlist.length,
       board_size: board.length,
