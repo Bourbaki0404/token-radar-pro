@@ -93,8 +93,8 @@ function run(): void {
   process.stdout.write(
     `token-radar-pro: ${snapshot.protocols.length} protocols -> ${board.length} ranked pre-token rows ` +
       `(${payload.watchlist_size} watchlist, ${payload.early_size} early, ${payload.live_size} live comps, ` +
-      `${payload.excluded_derivatives} derivatives excluded)\n` +
-      `token-radar-pro: wrote board.json, data.js, dashboard (${dashFiles.length} files), screenshots (${shots.length})\n`,
+      `${payload.excluded_derivatives} derivatives + ${payload.excluded_live_siblings} live-token siblings excluded)\n` +
+      `token-radar-pro: wrote board.json, data.js, dashboard (${dashFiles.length} files, ${dashBytes} B), screenshots (${shots.length})\n`,
   );
 }
 

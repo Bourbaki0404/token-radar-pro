@@ -30,6 +30,8 @@ export interface CategoryComp {
   p25: number | null;
   p75: number | null;
   calibrated_multiple: number;
+  bear_ratio: number;
+  bull_ratio: number;
 }
 
 export interface ModelConfig {
@@ -66,7 +68,7 @@ export const DEFAULT_MODEL: ModelConfig = {
   global_fallback_multiple: 0.25,
 };
 
-export const MODEL_VERSION = 'empirical-comp-v2.1';
+export const MODEL_VERSION = 'empirical-comp-v2.2';
 
 export interface FarmStepDetail {
   phase: string;
@@ -80,8 +82,11 @@ export interface FarmSummary {
   est_gas_usd: number;
   hold_days: number;
   weekly_minutes: number;
+  total_time_min: number;
+  est_net_roi_pct: number;
   primary_chain: string;
   gas_tier: 'L1-High' | 'L1-Mid' | 'L2-Low';
+  risk_flags: string[];
 }
 
 export interface BoardRow {
@@ -104,9 +109,14 @@ export interface BoardRow {
   bull_value_usd: number;
   airdrop_pool_usd: number;
   est_yield_per_1k: number;
+  confidence_grade: 'A' | 'B' | 'C';
+  confidence_score: number;
+  sibling_token: string | null;
   model: {
     category_multiple: number;
     category_peers: number;
+    bear_ratio: number;
+    bull_ratio: number;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -134,13 +144,19 @@ export interface RadarRow {
   bull_value_usd: number;
   airdrop_pool_usd: number;
   est_yield_per_1k: number;
+  confidence_grade: 'A' | 'B' | 'C';
+  confidence_score: number;
+  sibling_token: string | null;
   category_multiple: number;
   category_peers: number;
+  bear_ratio: number;
+  bull_ratio: number;
   growth_multiplier: number;
   maturity_multiplier: number;
   chain_multiplier: number;
   effective_multiple: number;
   farm_summary: FarmSummary;
+  farm_steps: FarmStepDetail[];
 }
 
 export interface LiveCompRow {
@@ -169,6 +185,7 @@ export interface RadarPayload {
   early_size: number;
   live_size: number;
   excluded_derivatives: number;
+  excluded_live_siblings: number;
   category_comps: Record<string, CategoryComp>;
   rows: RadarRow[];
   live: LiveCompRow[];
@@ -181,10 +198,19 @@ const EXCHANGE_PREFIX_RE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|
 const EXCLUDED_CATEGORIES = new Set([
   'Bridge',
   'Canonical Bridge',
+  'Cross Chain Bridge',
   'Liquid Staking',
   'Liquid Restaking',
   'Restaked BTC',
   'CEX',
+]);
+
+const GENERIC_STEMS = new Set([
+  'the', 'defi', 'open', 'liquid', 'super', 'meta', 'hyper', 'omni', 'multi',
+  'cross', 'crypto', 'chain', 'zero', 'prime', 'delta', 'alpha', 'beta',
+  'yield', 'stable', 'token', 'coin', 'swap', 'dex', 'pool', 'vault',
+  'finance', 'protocol', 'network', 'global', 'digital', 'capital', 'labs',
+  'dao', 'core', 'base', 'sol', 'eth', 'btc', 'usd',
 ]);
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -214,17 +240,38 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/** Excludes exchanges, versioned pools, and wrapped/staked/bridged derivative products. */
-export function isCleanCandidate(p: SnapshotProtocol): boolean {
+/** Extract non-generic brand stems from protocols that already record a live token. */
+export function buildLiveBrandStems(protocols: SnapshotProtocol[]): Map<string, string> {
+  const stems = new Map<string, string>();
+  for (const p of protocols) {
+    if (isPreToken(p)) continue;
+    const first = p.name.split(/[\s-]+/)[0]?.toLowerCase() ?? '';
+    if (first.length < 3 || GENERIC_STEMS.has(first)) continue;
+    if (!stems.has(first)) {
+      stems.set(first, p.symbol ? `${p.name} (${p.symbol})` : p.name);
+    }
+  }
+  return stems;
+}
+
+export function findLiveSibling(p: SnapshotProtocol, liveStems: Map<string, string>): string | null {
+  const first = p.name.split(/[\s-]+/)[0]?.toLowerCase() ?? '';
+  if (first.length < 3 || GENERIC_STEMS.has(first)) return null;
+  return liveStems.get(first) ?? null;
+}
+
+/** Excludes exchanges, versioned pools, wrapped/staked/bridged products, and live-token siblings. */
+export function isCleanCandidate(p: SnapshotProtocol, liveStems?: Map<string, string>): boolean {
   if (!isPreToken(p)) return false;
   if (p.category !== null && EXCLUDED_CATEGORIES.has(p.category)) return false;
   if (VERSIONED_RE.test(p.name)) return false;
   if (WRAPPED_STAKED_RE.test(p.name)) return false;
   if (EXCHANGE_PREFIX_RE.test(p.name)) return false;
+  if (liveStems && findLiveSibling(p, liveStems) !== null) return false;
   return true;
 }
 
-/** Calibrate category MCap/TVL multiples directly from live-token peers in the snapshot. */
+/** Calibrate category MCap/TVL multiples and empirical IQR bands directly from live-token peers. */
 export function calibrateCategoryMultiples(
   protocols: SnapshotProtocol[],
   cfg: ModelConfig,
@@ -248,6 +295,10 @@ export function calibrateCategoryMultiples(
     allRatios.length > 0
       ? clamp(quantile(allRatios, 0.5), cfg.multiple_min, cfg.multiple_max)
       : cfg.global_fallback_multiple;
+  const globalP25 = allRatios.length > 0 ? quantile(allRatios, 0.25) : globalMedian * 0.65;
+  const globalP75 = allRatios.length > 0 ? quantile(allRatios, 0.75) : globalMedian * 1.45;
+  const globalBearRatio = clamp(globalP25 / Math.max(globalMedian, 0.05), 0.50, 0.80);
+  const globalBullRatio = clamp(globalP75 / Math.max(globalMedian, 0.05), 1.25, 1.90);
 
   const comps: Record<string, CategoryComp> = {};
   const allCats = new Set<string>(protocols.map((p) => p.category ?? 'Uncategorized'));
@@ -264,18 +315,29 @@ export function calibrateCategoryMultiples(
         p25: null,
         p75: null,
         calibrated_multiple: round4(globalMedian),
+        bear_ratio: round4(globalBearRatio),
+        bull_ratio: round4(globalBullRatio),
       };
     } else {
       const rawMed = quantile(arr, 0.5);
+      const p25 = quantile(arr, 0.25);
+      const p75 = quantile(arr, 0.75);
       const weight = n / (n + cfg.shrinkage_k);
       const blended = clamp(weight * rawMed + (1 - weight) * globalMedian, cfg.multiple_min, cfg.multiple_max);
+      const catBear = n >= 3 ? clamp(p25 / Math.max(rawMed, 0.05), 0.45, 0.85) : globalBearRatio;
+      const catBull = n >= 3 ? clamp(p75 / Math.max(rawMed, 0.05), 1.20, 2.10) : globalBullRatio;
+      const iqrWeight = n >= 3 ? n / (n + 4) : 0;
+      const bearRatio = clamp(iqrWeight * catBear + (1 - iqrWeight) * globalBearRatio, 0.45, 0.85);
+      const bullRatio = clamp(iqrWeight * catBull + (1 - iqrWeight) * globalBullRatio, 1.20, 2.10);
       comps[cat] = {
         category: cat,
         peer_count: n,
         raw_median: round4(rawMed),
-        p25: round4(quantile(arr, 0.25)),
-        p75: round4(quantile(arr, 0.75)),
+        p25: round4(p25),
+        p75: round4(p75),
         calibrated_multiple: round4(blended),
+        bear_ratio: round4(bearRatio),
+        bull_ratio: round4(bullRatio),
       };
     }
   }
@@ -287,6 +349,7 @@ export function calibrateCategoryMultiples(
 export function computeImpliedValue(
   p: SnapshotProtocol,
   asOf: string,
+  floorUsd: number,
   comps: Record<string, CategoryComp>,
   globalMedian: number,
   cfg: ModelConfig,
@@ -295,6 +358,8 @@ export function computeImpliedValue(
   const comp = comps[catKey];
   const categoryMultiple = comp ? comp.calibrated_multiple : globalMedian;
   const categoryPeers = comp ? comp.peer_count : 0;
+  const bearRatio = comp ? comp.bear_ratio : 0.65;
+  const bullRatio = comp ? comp.bull_ratio : 1.45;
 
   const rawGrowth = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0;
   const growthPct = clamp(rawGrowth, cfg.growth_floor, cfg.growth_cap);
@@ -310,10 +375,17 @@ export function computeImpliedValue(
 
   const effectiveMultiple = categoryMultiple * growthMult * maturityMult * chainMult;
   const implied = Math.max(1, Math.round(p.tvl_usd * effectiveMultiple));
-  const bear = Math.max(1, Math.round(implied * 0.65));
-  const bull = Math.max(1, Math.round(implied * 1.45));
+  const bear = Math.max(1, Math.round(implied * bearRatio));
+  const bull = Math.max(1, Math.round(implied * bullRatio));
   const airdropPool = Math.max(1, Math.round(implied * (cfg.airdrop_alloc_pct / 100)));
   const estYieldPer1k = p.tvl_usd > 0 ? Math.round((airdropPool / p.tvl_usd) * 1000) : 0;
+
+  let confScore = 0;
+  confScore += categoryPeers >= 10 ? 35 : categoryPeers >= 3 ? 24 : categoryPeers >= 1 ? 14 : 6;
+  confScore += age !== null ? 25 : 6;
+  confScore += p.change_7d !== null ? 20 : 6;
+  confScore += p.tvl_usd >= floorUsd ? 20 : p.tvl_usd >= 20_000_000 ? 14 : 8;
+  const confidenceGrade: 'A' | 'B' | 'C' = confScore >= 80 ? 'A' : confScore >= 60 ? 'B' : 'C';
 
   return {
     implied,
@@ -321,8 +393,12 @@ export function computeImpliedValue(
     bull,
     airdropPool,
     estYieldPer1k,
+    confidenceGrade,
+    confidenceScore: confScore,
     categoryMultiple: round4(categoryMultiple),
     categoryPeers,
+    bearRatio: round4(bearRatio),
+    bullRatio: round4(bullRatio),
     growthPct: round4(growthPct),
     growthMult: round4(growthMult),
     maturityMult: round4(maturityMult),
@@ -390,6 +466,21 @@ function primaryCategoryAction(p: SnapshotProtocol, capital: number, chain: stri
   if (c.includes('privacy')) {
     return `Shield $${capital} of stablecoins through ${n} on ${chain} and keep the shielded note intact across multiple epochs.`;
   }
+  if (c.includes('restaking') || c.includes('staking')) {
+    return `Delegate or restake $${capital} of native collateral into ${n} on ${chain} and keep the validator/vault receipt staked.`;
+  }
+  if (c.includes('wrapper')) {
+    return `Mint $${capital} of ${n}'s yield-bearing wrapped stablecoin on ${chain} and hold or deploy it in a partnered DeFi pool.`;
+  }
+  if (c.includes('insurance')) {
+    return `Underwrite $${capital} in a low-risk cover pool on ${n} (${chain}) or purchase a small policy to log active protocol usage.`;
+  }
+  if (c.includes('governance')) {
+    return `Lock or deposit $${capital} into ${n}'s incentive gauge on ${chain} and cast votes across at least 2 consecutive epochs.`;
+  }
+  if (c.includes('otc') || c.includes('chain')) {
+    return `Bridge $${capital} of USDC/native gas onto ${n} (${chain}) and complete 3 distinct on-chain transfers or settlements.`;
+  }
   return `Deposit $${capital} of USDC into ${n}'s primary smart contract on ${chain} and keep the position active across snapshots.`;
 }
 
@@ -410,6 +501,8 @@ function recurringCategoryAction(p: SnapshotProtocol, chain: string): string {
 export function buildFarmPlan(
   p: SnapshotProtocol,
   age: number | null,
+  estYieldPer1k: number,
+  siblingToken: string | null,
 ): { summary: FarmSummary; steps: FarmStepDetail[]; stepStrings: string[] } {
   const chain = selectPrimaryChain(p.chains);
   const gas = gasProfile(chain);
@@ -417,6 +510,18 @@ export function buildFarmPlan(
   const holdDays = holdDaysForProtocol(age, p.change_7d);
   const weeks = Math.max(4, Math.ceil(holdDays / 7));
   const estGasUsd = Math.max(1, Math.round((2 + Math.ceil(weeks / 2)) * gas.txUsd));
+  const totalTimeMin = 5 + 15 + (p.chains.length > 1 ? 10 : 2) + weeks * 10 + 10;
+  const estGrossUsd = (capital * estYieldPer1k) / 1000;
+  const estNetRoiPct = capital > 0 ? Math.round(((estGrossUsd - estGasUsd) / capital) * 1000) / 10 : 0;
+
+  const riskFlags: string[] = [];
+  if (siblingToken) riskFlags.push(`Sibling token: ${siblingToken}`);
+  if (gas.tier === 'L1-High') riskFlags.push('High L1 gas');
+  if (p.change_7d !== null && p.change_7d <= -8) riskFlags.push(`7d TVL outflow (${p.change_7d.toFixed(1)}%)`);
+  if (age === null) riskFlags.push('Unlisted launch date');
+  else if (age < 90) riskFlags.push(`Young protocol (${age}d)`);
+  if (p.tvl_usd < 20_000_000) riskFlags.push('Early TVL (<$20M)');
+
   const multiChainNote =
     p.chains.length > 1
       ? `Secondary chain option: bridge $25 to ${p.chains.find((c) => c !== chain) ?? p.chains[0]} to qualify for cross-chain multipliers.`
@@ -473,8 +578,11 @@ export function buildFarmPlan(
       est_gas_usd: estGasUsd,
       hold_days: holdDays,
       weekly_minutes: 10,
+      total_time_min: totalTimeMin,
+      est_net_roi_pct: estNetRoiPct,
       primary_chain: chain,
       gas_tier: gas.tier,
+      risk_flags: riskFlags.slice(0, 3),
     },
     steps,
     stepStrings,
@@ -484,6 +592,7 @@ export function buildFarmPlan(
 export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL): { board: BoardRow[]; payload: RadarPayload } {
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watchlistSet = new Set(snapshot.watchlist);
+  const liveStems = buildLiveBrandStems(snapshot.protocols);
   const { globalMedian, livePeerCount, comps } = calibrateCategoryMultiples(snapshot.protocols, cfg);
 
   const chosen = new Map<string, SnapshotProtocol>();
@@ -493,9 +602,9 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     if (p) chosen.set(slug, p);
   }
 
-  // 2. Clean pre-token early radar candidates (no wrapped/staked/bridged/exchange/versioned pools).
+  // 2. Clean pre-token early radar candidates (no wrapped/staked/bridged/exchange/versioned/live-sibling pools).
   const cleanEarly = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isCleanCandidate(p))
+    .filter((p) => !chosen.has(p.slug) && isCleanCandidate(p, liveStems))
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1));
 
   for (const p of cleanEarly) {
@@ -515,11 +624,15 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
   }
 
   const excludedDerivatives = snapshot.protocols.filter((p) => isPreToken(p) && !isCleanCandidate(p) && !watchlistSet.has(p.slug)).length;
+  const excludedLiveSiblings = snapshot.protocols.filter(
+    (p) => isPreToken(p) && isCleanCandidate(p) && !isCleanCandidate(p, liveStems) && !watchlistSet.has(p.slug),
+  ).length;
 
   const scored = [...chosen.values()].map((p) => {
-    const val = computeImpliedValue(p, snapshot.as_of, comps, globalMedian, cfg);
-    const farm = buildFarmPlan(p, val.age);
-    return { p, val, farm };
+    const val = computeImpliedValue(p, snapshot.as_of, snapshot.floor_usd, comps, globalMedian, cfg);
+    const siblingToken = findLiveSibling(p, liveStems);
+    const farm = buildFarmPlan(p, val.age, val.estYieldPer1k, siblingToken);
+    return { p, val, farm, siblingToken };
   });
 
   scored.sort((a, b) => b.val.implied - a.val.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -544,9 +657,14 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     bull_value_usd: item.val.bull,
     airdrop_pool_usd: item.val.airdropPool,
     est_yield_per_1k: item.val.estYieldPer1k,
+    confidence_grade: item.val.confidenceGrade,
+    confidence_score: item.val.confidenceScore,
+    sibling_token: item.siblingToken,
     model: {
       category_multiple: item.val.categoryMultiple,
       category_peers: item.val.categoryPeers,
+      bear_ratio: item.val.bearRatio,
+      bull_ratio: item.val.bullRatio,
       growth_pct: item.val.growthPct,
       growth_multiplier: item.val.growthMult,
       maturity_multiplier: item.val.maturityMult,
@@ -574,7 +692,7 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
       symbol: p.symbol,
     }));
 
-  const rows: RadarRow[] = board.map((r) => ({
+  const rows: RadarRow[] = board.map((r, i) => ({
     rank: r.rank,
     slug: r.slug,
     name: r.name,
@@ -590,13 +708,19 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     bull_value_usd: r.bull_value_usd,
     airdrop_pool_usd: r.airdrop_pool_usd,
     est_yield_per_1k: r.est_yield_per_1k,
+    confidence_grade: r.confidence_grade,
+    confidence_score: r.confidence_score,
+    sibling_token: r.sibling_token,
     category_multiple: r.model.category_multiple,
     category_peers: r.model.category_peers,
+    bear_ratio: r.model.bear_ratio,
+    bull_ratio: r.model.bull_ratio,
     growth_multiplier: r.model.growth_multiplier,
     maturity_multiplier: r.model.maturity_multiplier,
     chain_multiplier: r.model.chain_multiplier,
     effective_multiple: r.model.effective_multiple,
     farm_summary: r.farm_summary,
+    farm_steps: scored[i]!.farm.steps,
   }));
 
   const earlyCount = board.filter((r) => r.tier === 'early').length;
@@ -617,6 +741,7 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
       early_size: earlyCount,
       live_size: live.length,
       excluded_derivatives: excludedDerivatives,
+      excluded_live_siblings: excludedLiveSiblings,
       category_comps: comps,
       rows,
       live,
