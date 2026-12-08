@@ -54,7 +54,7 @@ export const DEFAULT_MODEL: ModelConfig = {
   airdrop_alloc_pct: 10,
 };
 
-export const MODEL_VERSION = 'huber-size-curve-v5.0';
+export const MODEL_VERSION = 'huber-ev-v6.0';
 
 export interface FittedRegression {
   peer_count: number;
@@ -66,9 +66,34 @@ export interface FittedRegression {
   linear_mdape_pct: number;
   loocv_log_r2: number;
   linear_log_r2: number;
+  wf_test_n: number;
+  wf_r2: number;
+  wf_mdape_pct: number;
+  wf_linear_r2: number;
+  wf_linear_mdape_pct: number;
   residual_bear_mult: number;
   residual_bull_mult: number;
   global_linear_median: number;
+}
+
+export interface TokenOddsModel {
+  pool_size: number;
+  oos_auc: number;
+  oos_brier: number;
+  weights: number[];
+  base_rate: number;
+  cat_logits: Record<string, number>;
+}
+
+export interface SnapshotLedger {
+  total: number;
+  watchlist: number;
+  early: number;
+  deriv_excluded: number;
+  sibling_excluded: number;
+  live_total: number;
+  live_mcap: number;
+  live_unpriced: number;
 }
 
 export interface FarmStepDetail {
@@ -86,7 +111,11 @@ export interface FarmSummary {
   weekly_minutes: number;
   total_time_min: number;
   est_net_roi_pct: number;
+  net_usd: number;
+  net_per_hr: number;
+  verdict: 'FARM' | 'SELECTIVE' | 'DILUTED';
   primary_chain: string;
+  native_pair: string;
   gas_tier: 'L1-High' | 'L1-Mid' | 'L2-Low' | 'Sub-Cent';
   risk_flags: string[];
 }
@@ -107,6 +136,8 @@ export interface BoardRow {
   tier: 'watchlist' | 'early';
   age_days: number | null;
   implied_value_usd: number;
+  fdv_if_launched_usd: number;
+  token_odds_pct: number;
   bear_value_usd: number;
   bull_value_usd: number;
   airdrop_pool_usd: number;
@@ -140,6 +171,8 @@ export interface RadarRow {
   age_days: number | null;
   tier: 'watchlist' | 'early';
   implied_value_usd: number;
+  fdv_if_launched_usd: number;
+  token_odds_pct: number;
   bear_value_usd: number;
   bull_value_usd: number;
   airdrop_pool_usd: number;
@@ -178,6 +211,8 @@ export interface RadarPayload {
   model_version: string;
   model: ModelConfig;
   fit: FittedRegression;
+  odds: TokenOddsModel;
+  ledger: SnapshotLedger;
   live_peer_count: number;
   total_snapshot_protocols: number;
   watchlist_size: number;
@@ -429,6 +464,34 @@ export function fitHuberSizeCurve(
   const bearMult = logErrs.length > 0 ? clamp(Math.pow(10, quantile(logErrs, 0.25)), 0.25, 0.75) : 0.45;
   const bullMult = logErrs.length > 0 ? clamp(Math.pow(10, quantile(logErrs, 0.75)), 1.4, 3.8) : 2.2;
 
+  // Temporal Walk-Forward Validation (train on older 65% by listed_at, test on newer 35%)
+  const dated = calPeers.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
+  const splitIdx = Math.floor(dated.length * 0.65);
+  const trWf = dated.slice(0, splitIdx).map((p) => ({
+    tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, change_7d: p.change_7d, age_days: ageDays(asOf, p.listed_at), category: p.category,
+  }));
+  const teWf = dated.slice(splitIdx).map((p) => ({
+    tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, change_7d: p.change_7d, age_days: ageDays(asOf, p.listed_at), category: p.category,
+  }));
+  const wfFit = fitHuberCore(trWf, cfg);
+  const trWfRatios = trWf.map((p) => p.mcap_usd / p.tvl_usd).sort((a, b) => a - b);
+  const wfLinMed = trWfRatios.length > 0 ? quantile(trWfRatios, 0.5) : globalLinearMedian;
+  const wfYMean = teWf.length > 0 ? teWf.reduce((s, p) => s + Math.log10(p.mcap_usd), 0) / teWf.length : 7;
+  let wfSsTot = 0, wfSsH = 0, wfSsL = 0;
+  const wfApeH: number[] = [], wfApeL: number[] = [];
+  for (const p of teWf) {
+    const x = designRow(p.tvl_usd, p.change_7d, p.age_days, cfg);
+    const lp = x[0] * wfFit.coef[0]! + x[1] * wfFit.coef[1]! + x[2] * wfFit.coef[2]! + x[3] * wfFit.coef[3]! + (wfFit.catAdj[p.category ?? 'Uncategorized'] ?? 0);
+    const yt = Math.log10(p.mcap_usd);
+    wfSsTot += (yt - wfYMean) ** 2;
+    wfSsH += (yt - lp) ** 2;
+    wfSsL += (yt - Math.log10(Math.max(p.tvl_usd * wfLinMed, 1))) ** 2;
+    wfApeH.push(Math.abs(Math.pow(10, lp) - p.mcap_usd) / p.mcap_usd);
+    wfApeL.push(Math.abs(p.tvl_usd * wfLinMed - p.mcap_usd) / p.mcap_usd);
+  }
+  wfApeH.sort((a, b) => a - b);
+  wfApeL.sort((a, b) => a - b);
+
   const fit: FittedRegression = {
     peer_count: peerRows.length,
     intercept: round4(full.coef[0]!),
@@ -439,6 +502,11 @@ export function fitHuberSizeCurve(
     linear_mdape_pct: Math.round(quantile(apeLinear, 0.5) * 1000) / 10,
     loocv_log_r2: ssTot > 0 ? round4(1 - ssResHuber / ssTot) : 0,
     linear_log_r2: ssTot > 0 ? round4(1 - ssResLin / ssTot) : 0,
+    wf_test_n: teWf.length,
+    wf_r2: wfSsTot > 0 ? round4(1 - wfSsH / wfSsTot) : 0,
+    wf_mdape_pct: Math.round(quantile(wfApeH, 0.5) * 1000) / 10,
+    wf_linear_r2: wfSsTot > 0 ? round4(1 - wfSsL / wfSsTot) : 0,
+    wf_linear_mdape_pct: Math.round(quantile(wfApeL, 0.5) * 1000) / 10,
     residual_bear_mult: round4(bearMult),
     residual_bull_mult: round4(bullMult),
     global_linear_median: round4(globalLinearMedian),
@@ -464,12 +532,127 @@ export function fitHuberSizeCurve(
   return { fit, comps, catAdj: full.catAdj, fitSlugs };
 }
 
-/** Score a single pre-token protocol using the empirically fitted Huber log-log size curve. */
+function sigmoid(z: number): number {
+  return 1 / (1 + Math.exp(-clamp(z, -20, 20)));
+}
+
+function fitLogitCore(pool: SnapshotProtocol[], asOf: string, l2 = 2.0, priorK = 4): { w: number[]; baseRate: number; catLogits: Record<string, number> } {
+  const catStats = new Map<string, { pos: number; n: number }>();
+  let totPos = 0;
+  for (const p of pool) {
+    const y = isPreToken(p) ? 0 : 1;
+    totPos += y;
+    const c = p.category ?? 'Uncategorized';
+    const cur = catStats.get(c) ?? { pos: 0, n: 0 };
+    cur.pos += y;
+    cur.n += 1;
+    catStats.set(c, cur);
+  }
+  const baseRate = totPos / Math.max(pool.length, 1);
+  const catLogits: Record<string, number> = {};
+  for (const [c, s] of catStats.entries()) {
+    const r = clamp((s.pos + priorK * baseRate) / (s.n + priorK), 0.02, 0.98);
+    catLogits[c] = round4(Math.log(r / (1 - r)));
+  }
+  const fallbackLogit = Math.log(clamp(baseRate, 0.02, 0.98) / (1 - clamp(baseRate, 0.02, 0.98)));
+  const X = pool.map((p) => {
+    const age = ageDays(asOf, p.listed_at) ?? 365;
+    return [
+      1,
+      Math.log10(Math.max(p.tvl_usd, 1)) - 7.5,
+      Math.log10(Math.max(age, 14) / 365),
+      Math.log10(Math.max(p.chains.length, 1)),
+      catLogits[p.category ?? 'Uncategorized'] ?? fallbackLogit,
+      p.listed_at !== null ? 1 : 0,
+    ];
+  });
+  const y = pool.map((p) => (isPreToken(p) ? 0 : 1));
+  const m = 6;
+  const w = new Array<number>(m).fill(0);
+  for (let it = 0; it < 15; it++) {
+    const g = new Array<number>(m).fill(0);
+    const H: number[][] = Array.from({ length: m }, () => new Array<number>(m).fill(0));
+    for (let i = 0; i < X.length; i++) {
+      const xi = X[i]!;
+      const pi = sigmoid(xi.reduce((s, v, j) => s + v * w[j]!, 0));
+      const ri = pi * (1 - pi) + 1e-6;
+      for (let j = 0; j < m; j++) {
+        g[j] = g[j]! + (pi - y[i]!) * xi[j]!;
+        for (let k = 0; k < m; k++) H[j]![k] = H[j]![k]! + ri * xi[j]! * xi[k]!;
+      }
+    }
+    for (let j = 1; j < m; j++) { g[j] = g[j]! + l2 * w[j]!; H[j]![j] = H[j]![j]! + l2; }
+    for (let i = 0; i < m; i++) {
+      let piv = i;
+      for (let r = i + 1; r < m; r++) if (Math.abs(H[r]![i]!) > Math.abs(H[piv]![i]!)) piv = r;
+      [H[i], H[piv]] = [H[piv]!, H[i]!];
+      [g[i], g[piv]] = [g[piv]!, g[i]!];
+      const d = H[i]![i]! || 1e-12;
+      for (let k = i; k < m; k++) H[i]![k] = H[i]![k]! / d;
+      g[i] = g[i]! / d;
+      for (let r = 0; r < m; r++) {
+        if (r === i) continue;
+        const fa = H[r]![i]!;
+        for (let k = i; k < m; k++) H[r]![k] = H[r]![k]! - fa * H[i]![k]!;
+        g[r] = g[r]! - fa * g[i]!;
+      }
+    }
+    for (let j = 0; j < m; j++) w[j] = w[j]! - g[j]!;
+  }
+  return { w: w.map(round4), baseRate: round4(baseRate), catLogits };
+}
+
+export function predictTokenOdds(p: SnapshotProtocol, asOf: string, model: TokenOddsModel): number {
+  const age = ageDays(asOf, p.listed_at) ?? 365;
+  const fallback = Math.log(clamp(model.base_rate, 0.02, 0.98) / (1 - clamp(model.base_rate, 0.02, 0.98)));
+  const x = [
+    1,
+    Math.log10(Math.max(p.tvl_usd, 1)) - 7.5,
+    Math.log10(Math.max(age, 14) / 365),
+    Math.log10(Math.max(p.chains.length, 1)),
+    model.cat_logits[p.category ?? 'Uncategorized'] ?? fallback,
+    p.listed_at !== null ? 1 : 0,
+  ];
+  return clamp(sigmoid(x.reduce((s, v, j) => s + v * (model.weights[j] ?? 0), 0)), 0.08, 0.95);
+}
+
+/** Fit Ridge Logistic Regression for P(token) across clean DeFi protocols and validate via 5-fold OOS AUC & Brier. */
+export function fitTokenOddsModel(protocols: SnapshotProtocol[], asOf: string): TokenOddsModel {
+  const pool = protocols
+    .filter((p) => (p.category === null || !EXCLUDED_CATEGORIES.has(p.category)) && !VERSIONED_RE.test(p.name) && !WRAPPED_STAKED_RE.test(p.name) && !EXCHANGE_PREFIX_RE.test(p.name))
+    .sort((a, b) => (a.slug < b.slug ? -1 : 1));
+  const preds: { y: number; prob: number }[] = [];
+  for (let fold = 0; fold < 5; fold++) {
+    const tr = pool.filter((_, i) => i % 5 !== fold);
+    const te = pool.filter((_, i) => i % 5 === fold);
+    const sub = fitLogitCore(tr, asOf);
+    const subModel: TokenOddsModel = { pool_size: tr.length, oos_auc: 0, oos_brier: 0, weights: sub.w, base_rate: sub.baseRate, cat_logits: sub.catLogits };
+    for (const p of te) preds.push({ y: isPreToken(p) ? 0 : 1, prob: predictTokenOdds(p, asOf, subModel) });
+  }
+  const brier = preds.length > 0 ? preds.reduce((s, x) => s + (x.prob - x.y) ** 2, 0) / preds.length : 0.25;
+  const pos = preds.filter((x) => x.y === 1);
+  const neg = preds.filter((x) => x.y === 0);
+  let conc = 0;
+  for (const a of pos) for (const b of neg) conc += a.prob > b.prob ? 1 : a.prob === b.prob ? 0.5 : 0;
+  const auc = pos.length > 0 && neg.length > 0 ? conc / (pos.length * neg.length) : 0.5;
+  const full = fitLogitCore(pool, asOf);
+  return {
+    pool_size: pool.length,
+    oos_auc: round4(auc),
+    oos_brier: round4(brier),
+    weights: full.w,
+    base_rate: full.baseRate,
+    cat_logits: full.catLogits,
+  };
+}
+
+/** Score a single pre-token protocol using Huber size-curve FDV × fitted P(token) odds. */
 export function computeImpliedValue(
   p: SnapshotProtocol,
   asOf: string,
   floorUsd: number,
   fit: FittedRegression,
+  oddsModel: TokenOddsModel,
   catAdj: Record<string, number>,
   comps: Record<string, CategoryComp>,
   cfg: ModelConfig,
@@ -483,7 +666,9 @@ export function computeImpliedValue(
   const logCat = catAdj[catKey] ?? 0;
 
   const sizeCurveUsd = Math.max(1, Math.round(Math.pow(10, logSizeCurve)));
-  const implied = Math.max(1, Math.round(Math.pow(10, logSizeCurve + logGrowth + logAge + logCat)));
+  const fdvIfLaunched = Math.max(1, Math.round(Math.pow(10, logSizeCurve + logGrowth + logAge + logCat)));
+  const tokenOdds = predictTokenOdds(p, asOf, oddsModel);
+  const implied = Math.max(1, Math.round(fdvIfLaunched * tokenOdds));
   const bear = Math.max(1, Math.round(implied * fit.residual_bear_mult));
   const bull = Math.max(1, Math.round(implied * fit.residual_bull_mult));
   const airdropPool = Math.max(1, Math.round(implied * (cfg.airdrop_alloc_pct / 100)));
@@ -499,6 +684,8 @@ export function computeImpliedValue(
 
   return {
     implied,
+    fdvIfLaunched,
+    tokenOddsPct: Math.round(tokenOdds * 1000) / 10,
     bear,
     bull,
     airdropPool,
@@ -516,13 +703,28 @@ export function computeImpliedValue(
   };
 }
 
+/** Select primary execution chain ONLY from top-3 listed chains (never misassigning a minor tail chain). */
 function selectPrimaryChain(chains: string[]): string {
   if (chains.length === 0) return 'its primary chain';
-  const lowGasOrder = ['Solana', 'Base', 'Arbitrum', 'Optimism', 'Polygon', 'Avalanche', 'BSC', 'Binance', 'Tron', 'Sui', 'Aptos', 'Monad', 'Ink', 'Plume Mainnet'];
-  for (const preferred of lowGasOrder) {
-    if (chains.includes(preferred)) return preferred;
+  const top3 = chains.slice(0, 3);
+  const preferredOrder = ['Base', 'Arbitrum', 'Optimism', 'Polygon', 'Ink', 'Solana', 'BSC', 'Binance', 'Avalanche', 'Tron', 'Sui', 'Aptos', 'Monad'];
+  for (const preferred of preferredOrder) {
+    if (top3.includes(preferred)) return preferred;
   }
-  return chains[0]!;
+  return top3[0]!;
+}
+
+function nativePairForChain(chain: string): string {
+  const lc = chain.toLowerCase();
+  if (lc === 'solana') return 'USDC/SOL';
+  if (lc === 'tron') return 'USDC/TRX';
+  if (lc === 'bsc' || lc === 'binance') return 'USDC/BNB';
+  if (lc === 'sui') return 'USDC/SUI';
+  if (lc === 'aptos') return 'USDC/APT';
+  if (lc === 'avalanche') return 'USDC/AVAX';
+  if (lc === 'bitcoin') return 'BTC/USDC';
+  if (lc === 'bittensor') return 'TAO';
+  return 'USDC/ETH';
 }
 
 const SUB_CENT_CHAINS = new Set(['solana', 'tron', 'polygon', 'bsc', 'binance', 'sui', 'aptos', 'avalanche', 'algorand', 'stellar', 'near']);
@@ -567,14 +769,14 @@ function actionTagForCategory(category: string | null): string {
   return 'Core Deposit';
 }
 
-function primaryCategoryAction(p: SnapshotProtocol, capital: number, chain: string): string {
+function primaryCategoryAction(p: SnapshotProtocol, capital: number, chain: string, pair: string): string {
   const c = (p.category ?? '').toLowerCase();
   const n = p.name;
   if (c.includes('curator') || c.includes('allocator')) {
-    return `Deposit $${capital} of USDC or WETH into ${n}'s flagship curated vault on ${chain} and hold the vault receipt shares.`;
+    return `Deposit $${capital} of ${pair} into ${n}'s flagship curated vault on ${chain} and hold the vault receipt shares.`;
   }
   if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) {
-    return `Supply $${capital} of USDC or ETH as collateral on ${n} (${chain}) and borrow 20-30% against it to register active credit usage.`;
+    return `Supply $${capital} of ${pair} as collateral on ${n} (${chain}) and borrow 20-30% against it to register active credit usage.`;
   }
   if (c.includes('dex') || c.includes('yield') || c.includes('farm')) {
     return `Provide $${capital} in a core volatile or stable LP pool on ${n} (${chain}) and execute 2 small swaps to log trader volume.`;
@@ -633,6 +835,7 @@ export function buildFarmPlan(
   siblingToken: string | null,
 ): { summary: FarmSummary; steps: FarmStepDetail[]; stepStrings: string[] } {
   const chain = selectPrimaryChain(p.chains);
+  const pair = nativePairForChain(chain);
   const gas = gasProfile(chain);
   const capital = capitalForTvl(p.tvl_usd);
   const holdDays = holdDaysForProtocol(age, p.change_7d);
@@ -640,6 +843,10 @@ export function buildFarmPlan(
   const estGasUsd = gas.tier === 'Sub-Cent' ? 0.5 : Math.max(1, Math.round((2 + Math.ceil(weeks / 2)) * gas.txUsd));
   const totalTimeMin = 5 + 15 + (p.chains.length > 1 ? 10 : 2) + weeks * 10 + 10;
   const estGrossUsd = (capital * estYieldPer1k) / 1000;
+  const netUsd = Math.round((estGrossUsd - estGasUsd) * 10) / 10;
+  const netPerHr = Math.round((netUsd / (totalTimeMin / 60)) * 10) / 10;
+  const benchNetPerHr = Math.round(((estYieldPer1k - estGasUsd) / (totalTimeMin / 60)) * 10) / 10;
+  const verdict: 'FARM' | 'SELECTIVE' | 'DILUTED' = benchNetPerHr >= 12 ? 'FARM' : benchNetPerHr >= 3 ? 'SELECTIVE' : 'DILUTED';
   const estNetRoiPct = capital > 0 ? Math.round(((estGrossUsd - estGasUsd) / capital) * 1000) / 10 : 0;
 
   const riskFlags: string[] = [];
@@ -664,7 +871,7 @@ export function buildFarmPlan(
     },
     {
       phase: '2. Core Position',
-      action: primaryCategoryAction(p, capital, chain),
+      action: primaryCategoryAction(p, capital, chain, pair),
       cost: `$${capital} working capital + ${gas.label}`,
       time: '15 minutes',
     },
@@ -709,7 +916,11 @@ export function buildFarmPlan(
       weekly_minutes: 10,
       total_time_min: totalTimeMin,
       est_net_roi_pct: estNetRoiPct,
+      net_usd: netUsd,
+      net_per_hr: netPerHr,
+      verdict,
       primary_chain: chain,
+      native_pair: pair,
       gas_tier: gas.tier,
       risk_flags: riskFlags.slice(0, 3),
     },
@@ -723,6 +934,7 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
   const watchlistSet = new Set(snapshot.watchlist);
   const liveStems = buildLiveBrandStems(snapshot.protocols);
   const { fit, comps, catAdj, fitSlugs } = fitHuberSizeCurve(snapshot.protocols, snapshot.as_of, cfg);
+  const odds = fitTokenOddsModel(snapshot.protocols, snapshot.as_of);
 
   const chosen = new Map<string, SnapshotProtocol>();
   for (const slug of snapshot.watchlist) {
@@ -755,7 +967,7 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
   ).length;
 
   const scored = [...chosen.values()].map((p) => {
-    const val = computeImpliedValue(p, snapshot.as_of, snapshot.floor_usd, fit, catAdj, comps, cfg);
+    const val = computeImpliedValue(p, snapshot.as_of, snapshot.floor_usd, fit, odds, catAdj, comps, cfg);
     const siblingToken = findLiveSibling(p, liveStems);
     const farm = buildFarmPlan(p, val.age, val.estYieldPer1k, siblingToken);
     return { p, val, farm, siblingToken };
@@ -779,6 +991,8 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     tier: watchlistSet.has(item.p.slug) ? 'watchlist' : 'early',
     age_days: item.val.age,
     implied_value_usd: item.val.implied,
+    fdv_if_launched_usd: item.val.fdvIfLaunched,
+    token_odds_pct: item.val.tokenOddsPct,
     bear_value_usd: item.val.bear,
     bull_value_usd: item.val.bull,
     airdrop_pool_usd: item.val.airdropPool,
@@ -830,6 +1044,8 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
     age_days: r.age_days,
     tier: r.tier,
     implied_value_usd: r.implied_value_usd,
+    fdv_if_launched_usd: r.fdv_if_launched_usd,
+    token_odds_pct: r.token_odds_pct,
     bear_value_usd: r.bear_value_usd,
     bull_value_usd: r.bull_value_usd,
     airdrop_pool_usd: r.airdrop_pool_usd,
@@ -847,6 +1063,18 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
   }));
 
   const earlyCount = board.filter((r) => r.tier === 'early').length;
+  const liveAll = snapshot.protocols.filter((p) => !isPreToken(p));
+  const liveMcapCount = liveAll.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0).length;
+  const ledger: SnapshotLedger = {
+    total: snapshot.protocols.length,
+    watchlist: snapshot.watchlist.length,
+    early: earlyCount,
+    deriv_excluded: excludedDerivatives,
+    sibling_excluded: excludedLiveSiblings,
+    live_total: liveAll.length,
+    live_mcap: liveMcapCount,
+    live_unpriced: liveAll.length - liveMcapCount,
+  };
 
   return {
     board,
@@ -857,6 +1085,8 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
       model_version: MODEL_VERSION,
       model: cfg,
       fit,
+      odds,
+      ledger,
       live_peer_count: fit.peer_count,
       total_snapshot_protocols: snapshot.protocols.length,
       watchlist_size: snapshot.watchlist.length,
