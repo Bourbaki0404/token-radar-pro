@@ -68,7 +68,7 @@ export const DEFAULT_MODEL: ModelConfig = {
   global_fallback_multiple: 0.25,
 };
 
-export const MODEL_VERSION = 'empirical-comp-v2.2';
+export const MODEL_VERSION = 'empirical-comp-v3.0';
 
 export interface FarmStepDetail {
   phase: string;
@@ -78,6 +78,7 @@ export interface FarmStepDetail {
 }
 
 export interface FarmSummary {
+  action_tag: string;
   capital_usd: number;
   est_gas_usd: number;
   hold_days: number;
@@ -439,6 +440,24 @@ function holdDaysForProtocol(age: number | null, change7d: number | null): numbe
   return 30;
 }
 
+function actionTagForCategory(category: string | null): string {
+  const c = (category ?? '').toLowerCase();
+  if (c.includes('curator') || c.includes('allocator')) return 'Curated Vault';
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) return 'Lend + Borrow';
+  if (c.includes('dex') || c.includes('yield') || c.includes('farm')) return 'LP + Swaps';
+  if (c.includes('rwa')) return 'RWA Mint';
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('basis')) return 'Perp Margin';
+  if (c.includes('payment')) return 'Channel Flow';
+  if (c.includes('prediction')) return 'Hedged Bets';
+  if (c.includes('privacy')) return 'Shielded Note';
+  if (c.includes('restaking') || c.includes('staking')) return 'Restake Vault';
+  if (c.includes('wrapper')) return 'Mint + LP';
+  if (c.includes('insurance')) return 'Cover Pool';
+  if (c.includes('governance')) return 'Gauge Lock';
+  if (c.includes('otc') || c.includes('chain')) return 'Bridge + Tx';
+  return 'Core Deposit';
+}
+
 function primaryCategoryAction(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const n = p.name;
@@ -574,6 +593,7 @@ export function buildFarmPlan(
 
   return {
     summary: {
+      action_tag: actionTagForCategory(p.category),
       capital_usd: capital,
       est_gas_usd: estGasUsd,
       hold_days: holdDays,
@@ -679,7 +699,6 @@ export function buildRadar(snapshot: Snapshot, cfg: ModelConfig = DEFAULT_MODEL)
   const live: LiveCompRow[] = snapshot.protocols
     .filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX')
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd)
-    .slice(0, 40)
     .map((p) => ({
       slug: p.slug,
       name: p.name,

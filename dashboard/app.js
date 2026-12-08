@@ -62,8 +62,62 @@
     return days + 'd';
   }
 
-  /** Mirrors lib/model.ts computeImpliedValue so sandbox edits and server output agree 100%. */
-  function computeImpliedRow(row, cfg) {
+  function quantile(sorted, q) {
+    if (sorted.length === 0) return 0;
+    const pos = (sorted.length - 1) * q;
+    const base = Math.floor(pos);
+    const rest = pos - base;
+    return sorted[base + 1] !== undefined
+      ? sorted[base] + rest * (sorted[base + 1] - sorted[base])
+      : sorted[base];
+  }
+
+  /** Empirical Bayes category calibration directly from all live-token peers in the snapshot. */
+  function calibrateCategoryMultiples(livePeers, cfg) {
+    const allRatios = [];
+    const byCat = new Map();
+    for (const p of livePeers || []) {
+      if (!p.mcap_usd || p.mcap_usd <= 0 || !p.tvl_usd || p.tvl_usd <= 0) continue;
+      const ratio = clamp(p.mcap_usd / p.tvl_usd, 0.05, 1.2);
+      allRatios.push(ratio);
+      const cat = p.category || 'Uncategorized';
+      const arr = byCat.get(cat) || [];
+      arr.push(ratio);
+      byCat.set(cat, arr);
+    }
+    allRatios.sort((a, b) => a - b);
+    const globalMedian = allRatios.length > 0
+      ? clamp(quantile(allRatios, 0.5), cfg.multiple_min, cfg.multiple_max)
+      : cfg.global_fallback_multiple;
+    const gBear = allRatios.length > 0 ? clamp(quantile(allRatios, 0.25) / Math.max(globalMedian, 0.05), 0.5, 0.8) : 0.65;
+    const gBull = allRatios.length > 0 ? clamp(quantile(allRatios, 0.75) / Math.max(globalMedian, 0.05), 1.25, 1.9) : 1.45;
+    const comps = {};
+    for (const [cat, arr] of byCat.entries()) {
+      arr.sort((a, b) => a - b);
+      const n = arr.length;
+      const rawMed = quantile(arr, 0.5);
+      const w = n / (n + cfg.shrinkage_k);
+      const cal = clamp(w * rawMed + (1 - w) * globalMedian, cfg.multiple_min, cfg.multiple_max);
+      const iqrW = n >= 3 ? n / (n + 4) : 0;
+      const catBear = n >= 3 ? clamp(quantile(arr, 0.25) / Math.max(rawMed, 0.05), 0.45, 0.85) : gBear;
+      const catBull = n >= 3 ? clamp(quantile(arr, 0.75) / Math.max(rawMed, 0.05), 1.2, 2.1) : gBull;
+      comps[cat] = {
+        peer_count: n,
+        raw_median: Math.round(rawMed * 1e4) / 1e4,
+        calibrated_multiple: Math.round(cal * 1e4) / 1e4,
+        bear_ratio: Math.round(clamp(iqrW * catBear + (1 - iqrW) * gBear, 0.45, 0.85) * 1e4) / 1e4,
+        bull_ratio: Math.round(clamp(iqrW * catBull + (1 - iqrW) * gBull, 1.2, 2.1) * 1e4) / 1e4,
+      };
+    }
+    return { globalMedian: Math.round(globalMedian * 1e4) / 1e4, gBear, gBull, comps };
+  }
+
+  /** Scores a pre-token protocol purely from TVL, live category comps, 7d growth, age, and chain count. */
+  function computeImpliedRow(row, cal, cfg) {
+    const comp = cal.comps[row.category || 'Uncategorized'];
+    const catMult = comp ? comp.calibrated_multiple : cal.globalMedian;
+    const bearRatio = comp ? comp.bear_ratio : cal.gBear;
+    const bullRatio = comp ? comp.bull_ratio : cal.gBull;
     const rawGrowth = typeof row.change_7d === 'number' && Number.isFinite(row.change_7d) ? row.change_7d : 0;
     const growthPct = clamp(rawGrowth, cfg.growth_floor, cfg.growth_cap);
     const growthMult = 1 + (growthPct / 100) * cfg.growth_weight;
@@ -73,15 +127,19 @@
       (clamp(ageForModel, 0, cfg.maturity_days) / cfg.maturity_days) * (1 - cfg.maturity_floor);
     const extraChains = clamp(Math.max((row.chains?.length ?? 1) - 1, 0), 0, cfg.chain_bonus_cap_extra);
     const chainMult = 1 + extraChains * cfg.chain_bonus_per_extra;
-    const effectiveMultiple = row.category_multiple * growthMult * maturityMult * chainMult;
+    const effectiveMultiple = catMult * growthMult * maturityMult * chainMult;
     const implied = Math.max(1, Math.round(row.tvl_usd * effectiveMultiple));
-    const bear = Math.max(1, Math.round(implied * (row.bear_ratio ?? 0.65)));
-    const bull = Math.max(1, Math.round(implied * (row.bull_ratio ?? 1.45)));
+    const bear = Math.max(1, Math.round(implied * bearRatio));
+    const bull = Math.max(1, Math.round(implied * bullRatio));
     const airdropPool = Math.max(1, Math.round(implied * (cfg.airdrop_alloc_pct / 100)));
     const estYieldPer1k = row.tvl_usd > 0 ? Math.round((airdropPool / row.tvl_usd) * 1000) : 0;
 
     return {
       ...row,
+      category_multiple: catMult,
+      category_peers: comp ? comp.peer_count : 0,
+      bear_ratio: bearRatio,
+      bull_ratio: bullRatio,
       implied_value_usd: implied,
       bear_value_usd: bear,
       bull_value_usd: bull,
@@ -95,16 +153,48 @@
   }
 
   function recomputeBoard() {
-    const scored = DATA.rows.map((r) => computeImpliedRow(r, state.cfg));
+    const cal = calibrateCategoryMultiples(DATA.live, state.cfg);
+    const scored = DATA.rows.map((r) => computeImpliedRow(r, cal, state.cfg));
     scored.sort((a, b) => b.implied_value_usd - a.implied_value_usd || (a.slug < b.slug ? -1 : 1));
-    scored.forEach((r, idx) => {
-      r.rank = idx + 1;
-    });
-    return scored;
+    scored.forEach((r, idx) => { r.rank = idx + 1; });
+    return { board: scored, cal };
   }
 
-  function getFarmStepsForRow(row) {
-    return Array.isArray(row.farm_steps) ? row.farm_steps : [];
+  /** Concrete category- and chain-aware 6-step farm playbook with explicit $ costs and time budgets. */
+  function buildFarmPlan(row) {
+    const fs = row.farm_summary;
+    const ch = fs.primary_chain;
+    const cap = fs.capital_usd;
+    const days = fs.hold_days;
+    const wks = Math.max(4, Math.ceil(days / 7));
+    const gasLbl = fs.gas_tier === 'L1-High' ? '$6-$14 ETH gas' : fs.gas_tier === 'L1-Mid' ? '$3-$6 L1 fee' : '<$0.50 ' + ch + ' gas';
+    const c = (row.category || '').toLowerCase();
+    const n = row.name;
+
+    let core = `Deposit $${cap} USDC into ${n}'s primary contract on ${ch} and keep active across snapshots.`;
+    if (c.includes('curator') || c.includes('allocator')) core = `Deposit $${cap} USDC/WETH into ${n}'s flagship curated vault on ${ch}; hold vault receipt shares.`;
+    else if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) core = `Supply $${cap} USDC/ETH collateral on ${n} (${ch}) and borrow 20-30% to log active credit usage.`;
+    else if (c.includes('dex') || c.includes('yield') || c.includes('farm')) core = `Add $${cap} to a core LP pool on ${n} (${ch}) and execute 2 small swaps to record trader volume.`;
+    else if (c.includes('rwa')) core = `Mint/subscribe $${cap} of ${n}'s yield-bearing RWA token on ${ch} and hold in self-custody.`;
+    else if (c.includes('perpetual') || c.includes('derivative') || c.includes('basis')) core = `Deposit $${cap} USDC margin on ${n} (${ch}) and run a 1-2x delta-neutral position for volume points.`;
+    else if (c.includes('prediction')) core = `Deposit $${cap} on ${n} (${ch}) and place small hedged positions across 3 active markets.`;
+    else if (c.includes('restaking') || c.includes('staking')) core = `Delegate/restake $${cap} native collateral into ${n} (${ch}) and hold the staked receipt.`;
+    else if (c.includes('payment')) core = `Fund $${cap} on ${n} (${ch}) and route 3+ outbound/inbound transfers across distinct epochs.`;
+
+    let cadence = `Run one qualifying interaction (compound, top-up, or sign-in) every 7-10d on ${ch}.`;
+    if (c.includes('curator') || c.includes('allocator')) cadence = `Top up $25 into a secondary ${n} vault on ${ch} every 2 weeks to prove organic retention.`;
+    else if (c.includes('dex') || c.includes('perpetual') || c.includes('derivative')) cadence = `Execute 1 weekly swap or position rebalance on ${n} (${ch}) for consecutive active weeks.`;
+    else if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) cadence = `Repay a small debt slice or claim yield weekly on ${n} (${ch}) to keep credit activity fresh.`;
+
+    const secChain = (row.chains || []).find((x) => x !== ch);
+    return [
+      { phase: '1. Wallet Setup', action: `Fund a clean wallet with $${cap} + gas on ${ch}; avoid circular transfers from sybil-flagged addresses.`, cost: gasLbl, time: '5m' },
+      { phase: '2. Core Position', action: core, cost: `$${cap} + ${gasLbl}`, time: '15m' },
+      { phase: '3. Chain Footprint', action: secChain ? `Bridge $25 to ${secChain} to qualify for cross-chain multipliers.` : `Keep all activity on ${ch} from one address so balances stay unified.`, cost: secChain ? `$25 + ${gasLbl}` : '$0 extra', time: secChain ? '10m' : '2m' },
+      { phase: '4. Weekly Cadence', action: cadence, cost: fs.gas_tier === 'L1-High' ? '~$10/wk gas' : '~$0.50/wk gas', time: '10m/wk' },
+      { phase: '5. Snapshot Hold', action: `Hold the $${cap} position uninterrupted for ${days}d (${wks} wks) to clear time-weighted thresholds.`, cost: `$${cap} recoverable`, time: `${days}d hold` },
+      { phase: '6. Claim & Unwind', action: `Verify eligibility via ${n}'s official docs before exit, log tx hashes, and revoke token approvals.`, cost: gasLbl, time: '10m' },
+    ];
   }
 
   function getUniqueOptions(rows) {
@@ -168,58 +258,61 @@
     const maxV = Math.max(row.bull_value_usd, 1);
     const bearX = Math.round((row.bear_value_usd / maxV) * 100);
     const baseX = Math.round((row.implied_value_usd / maxV) * 100);
-    return `<svg width="100%" height="26" viewBox="0 0 300 26" preserveAspectRatio="none" aria-label="Valuation band">
-      <rect x="0" y="10" width="300" height="6" rx="3" fill="#080c14" stroke="#1e2d45"/>
-      <rect x="${bearX * 3}" y="10" width="${Math.max(8, (100 - bearX) * 3)}" height="6" rx="3" fill="rgba(56,189,248,0.28)"/>
-      <circle cx="${Math.min(294, Math.max(6, baseX * 3))}" cy="13" r="5" fill="#38bdf8"/>
+    return `<svg width="100%" height="16" viewBox="0 0 300 16" preserveAspectRatio="none" aria-label="Empirical IQR valuation band">
+      <rect x="0" y="5" width="300" height="6" rx="3" fill="#080c14" stroke="#1e2d45"/>
+      <rect x="${bearX * 3}" y="5" width="${Math.max(8, (100 - bearX) * 3)}" height="6" rx="3" fill="rgba(56,189,248,0.3)"/>
+      <circle cx="${Math.min(294, Math.max(6, baseX * 3))}" cy="8" r="4.5" fill="#38bdf8"/>
     </svg>`;
   }
 
-  function renderMarketViz(board, filtered) {
+  function renderMethodRibbon(board) {
+    const catTotals = new Map();
+    for (const r of board) {
+      const cat = r.category || 'Uncategorized';
+      const cur = catTotals.get(cat) || { cat, implied: 0, count: 0, mult: r.category_multiple };
+      cur.implied += r.implied_value_usd;
+      cur.count += 1;
+      catTotals.set(cat, cur);
+    }
+    const topCats = [...catTotals.values()].sort((a, b) => b.implied - a.implied).slice(0, 5);
+    return `<section class="method-bar" aria-label="Valuation formula and top category comps">
+      <div class="method-formula"><span>Model:</span> TVL × CatComp(n) × (1 + clamp(7d) × ${state.cfg.growth_weight.toFixed(2)}) × Maturity(age) × MultiChain</div>
+      <div class="cat-pills">
+        ${topCats
+          .map(
+            (c) => `<button class="cat-pill ${state.category === c.cat ? 'active' : ''}" data-cat-pick="${esc(c.cat)}" title="Filter ${esc(c.cat)} (${c.count} rows, ${fmtUsd(c.implied)} implied)"><strong>${esc(c.cat.length > 16 ? c.cat.slice(0, 15) + '…' : c.cat)}</strong> ${c.mult.toFixed(2)}x</button>`,
+          )
+          .join('')}
+      </div>
+    </section>`;
+  }
+
+  function renderScatterSvg(board, filtered, globalMed) {
     const activeSlugs = new Set(filtered.map((r) => r.slug));
-    const W = 720;
-    const H = 152;
+    const W = 960;
+    const H = 120;
     const padL = 44;
     const padR = 20;
-    const padT = 14;
-    const padB = 24;
+    const padT = 10;
+    const padB = 20;
     const xMin = Math.log10(4_500_000);
     const xMax = Math.log10(3_500_000_000);
     const yMin = Math.log10(600_000);
     const yMax = Math.log10(1_500_000_000);
     const mapX = (tvl) => padL + ((clamp(Math.log10(Math.max(tvl, 1)), xMin, xMax) - xMin) / (xMax - xMin)) * (W - padL - padR);
     const mapY = (val) => H - padB - ((clamp(Math.log10(Math.max(val, 1)), yMin, yMax) - yMin) / (yMax - yMin)) * (H - padT - padB);
-
-    const xTicks = [
-      [10_000_000, '$10M'],
-      [100_000_000, '$100M'],
-      [1_000_000_000, '$1B'],
-    ];
-    const yTicks = [
-      [1_000_000, '$1M'],
-      [10_000_000, '$10M'],
-      [100_000_000, '$100M'],
-      [1_000_000_000, '$1B'],
-    ];
-
-    const med = DATA.global_comp_median || 0.25;
-    const refX1 = mapX(5_000_000);
-    const refY1 = mapY(5_000_000 * med);
-    const refX2 = mapX(3_200_000_000);
-    const refY2 = mapY(3_200_000_000 * med);
+    const med = globalMed || DATA.global_comp_median || 0.25;
 
     const dots = board
       .map((r) => {
         const cx = mapX(r.tvl_usd);
         const cy = mapY(r.implied_value_usd);
         const isAct = state.scope === 'live' ? true : activeSlugs.has(r.slug);
-        const isSel = state.selectedSlug === r.slug;
         const fill = r.change_7d === null ? '#64748b' : r.change_7d >= 0 ? '#10b981' : '#f43f5e';
-        const rad = isSel ? 5.5 : r.tier === 'watchlist' ? 4 : 2.8;
-        const stroke = isSel ? '#ffffff' : r.tier === 'watchlist' ? '#f59e0b' : 'none';
-        const sw = isSel ? 1.8 : r.tier === 'watchlist' ? 1.2 : 0;
-        const op = isSel ? 1 : isAct ? (r.tier === 'watchlist' ? 0.92 : 0.72) : 0.14;
-        return `<circle class="scatter-dot" data-slug="${esc(r.slug)}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rad}" fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${sw}"><title>#${r.rank} ${esc(r.name)} · TVL ${fmtUsd(r.tvl_usd)} · Implied ${fmtUsd(r.implied_value_usd)} (${fmtPct(r.change_7d)})</title></circle>`;
+        const rad = r.tier === 'watchlist' ? 3.8 : 2.6;
+        const stroke = r.tier === 'watchlist' ? '#f59e0b' : 'none';
+        const op = isAct ? (r.tier === 'watchlist' ? 0.94 : 0.74) : 0.14;
+        return `<circle class="scatter-dot" data-slug="${esc(r.slug)}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${rad}" fill="${fill}" fill-opacity="${op}" stroke="${stroke}" stroke-width="${r.tier === 'watchlist' ? 1.2 : 0}"><title>#${r.rank} ${esc(r.name)} · TVL ${fmtUsd(r.tvl_usd)} · Implied ${fmtUsd(r.implied_value_usd)} (${fmtPct(r.change_7d)})</title></circle>`;
       })
       .join('');
 
@@ -229,112 +322,57 @@
       .map((r) => {
         const cx = mapX(r.tvl_usd);
         const cy = mapY(r.implied_value_usd);
-        if (placed.length >= 3) return '';
-        if (placed.some((p) => Math.abs(p.x - cx) < 95 && Math.abs(p.y - cy) < 16)) return '';
+        if (placed.length >= 3 || placed.some((p) => Math.abs(p.x - cx) < 110 && Math.abs(p.y - cy) < 16)) return '';
         placed.push({ x: cx, y: cy });
-        const shortName = r.name.length > 15 ? r.name.slice(0, 14) + '…' : r.name;
-        const anchor = cx > W - 125 ? 'end' : 'start';
-        const dx = anchor === 'end' ? -8 : 8;
-        const dy = placed.length === 1 ? 3 : 4;
-        return `<text x="${(cx + dx).toFixed(1)}" y="${clamp(cy + dy, 13, H - padB - 4).toFixed(1)}" text-anchor="${anchor}" fill="#e2e8f0" font-size="10" font-family="ui-monospace,monospace" pointer-events="none">${esc(shortName)}</text>`;
+        const shortName = r.name.length > 16 ? r.name.slice(0, 15) + '…' : r.name;
+        const anchor = cx > W - 130 ? 'end' : 'start';
+        return `<text x="${(cx + (anchor === 'end' ? -8 : 8)).toFixed(1)}" y="${clamp(cy + 3, 12, H - padB - 4).toFixed(1)}" text-anchor="${anchor}" fill="#e2e8f0" font-size="10" font-family="ui-monospace,monospace" pointer-events="none">${esc(shortName)}</text>`;
       })
       .join('');
 
-    const catTotals = new Map();
-    for (const r of board) {
-      const cat = r.category || 'Uncategorized';
-      const cur = catTotals.get(cat) || { cat, implied: 0, count: 0, mult: r.category_multiple };
-      cur.implied += r.implied_value_usd;
-      cur.count += 1;
-      catTotals.set(cat, cur);
-    }
-    const topCats = [...catTotals.values()].sort((a, b) => b.implied - a.implied).slice(0, 6);
-    const maxCatImplied = topCats[0]?.implied || 1;
-
-    return `<section class="viz-grid" aria-label="Market valuation map and category breakdown">
-      <div class="viz-card">
-        <div class="viz-head">
-          <span class="viz-title">Implied Launch Value vs. TVL (Log Scale)</span>
-          <div class="viz-legend">
-            <span><i class="leg-dot" style="background:#10b981"></i>7d +</span>
-            <span><i class="leg-dot" style="background:#f43f5e"></i>7d −</span>
-            <span><i class="leg-dot" style="background:transparent;border:1.5px solid #f59e0b"></i>Watchlist</span>
-          </div>
-        </div>
-        <svg class="scatter-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Scatter plot of Implied Launch Value versus TVL">
-          ${yTicks.map(([v, lbl]) => {
-            const y = mapY(v).toFixed(1);
-            return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e2d45" stroke-dasharray="2 3"/><text x="${padL - 5}" y="${Number(y) + 3}" text-anchor="end" fill="#64748b" font-size="9.5" font-family="ui-monospace,monospace">${lbl}</text>`;
-          }).join('')}
-          ${xTicks.map(([v, lbl]) => {
-            const x = mapX(v).toFixed(1);
-            return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="#1e2d45" stroke-dasharray="2 3"/><text x="${x}" y="${H - 7}" text-anchor="middle" fill="#64748b" font-size="9.5" font-family="ui-monospace,monospace">${lbl} TVL</text>`;
-          }).join('')}
-          <line x1="${refX1.toFixed(1)}" y1="${refY1.toFixed(1)}" x2="${refX2.toFixed(1)}" y2="${refY2.toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.42" stroke-dasharray="4 3"/>
-          <text x="${padL + 8}" y="${padT + 10}" fill="#38bdf8" fill-opacity="0.82" font-size="9.5" font-family="ui-monospace,monospace">Dashed line: ${med.toFixed(2)}x live peer median</text>
-          ${dots}
-          ${labels}
-        </svg>
-      </div>
-      <div class="viz-card">
-        <div class="viz-head">
-          <span class="viz-title">Top Categories by Implied Value</span>
-          <span style="font-size:10.5px;color:var(--text-3)">Click to filter</span>
-        </div>
-        <div class="cat-bars">
-          ${topCats
-            .map((c) => {
-              const pct = clamp(Math.round((c.implied / maxCatImplied) * 100), 6, 100);
-              const isAct = state.category === c.cat;
-              return `<div class="cat-bar-row ${isAct ? 'active' : ''}" data-cat-pick="${esc(c.cat)}" title="Filter by ${esc(c.cat)} (${c.count} protocols, ${c.mult.toFixed(2)}x comp)">
-                <span class="cat-bar-name">${esc(c.cat)}</span>
-                <div class="cat-bar-track"><div class="cat-bar-fill" style="width:${pct}%"></div></div>
-                <span class="cat-bar-meta"><strong>${fmtUsd(c.implied)}</strong> · ${c.mult.toFixed(2)}x</span>
-              </div>`;
-            })
-            .join('')}
+    return `<div class="sandbox-viz">
+      <div class="viz-head">
+        <span class="viz-title">Live Valuation Map — Implied Value vs. TVL (Filtered Subset Highlighted)</span>
+        <div class="viz-legend">
+          <span><i class="leg-dot" style="background:#10b981"></i>7d +</span>
+          <span><i class="leg-dot" style="background:#f43f5e"></i>7d −</span>
+          <span><i class="leg-dot" style="background:transparent;border:1.5px solid #f59e0b"></i>Watchlist</span>
         </div>
       </div>
-    </section>`;
+      <svg class="scatter-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Implied Launch Value vs TVL scatter plot">
+        ${[[1e6, '$1M'], [1e7, '$10M'], [1e8, '$100M'], [1e9, '$1B']].map(([v, l]) => {
+          const y = mapY(v).toFixed(1);
+          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e2d45" stroke-dasharray="2 3"/><text x="${padL - 5}" y="${Number(y) + 3}" text-anchor="end" fill="#64748b" font-size="9" font-family="ui-monospace,monospace">${l}</text>`;
+        }).join('')}
+        ${[[1e7, '$10M TVL'], [1e8, '$100M TVL'], [1e9, '$1B TVL']].map(([v, l]) => {
+          const x = mapX(v).toFixed(1);
+          return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="#1e2d45" stroke-dasharray="2 3"/><text x="${x}" y="${H - 5}" text-anchor="middle" fill="#64748b" font-size="9" font-family="ui-monospace,monospace">${l}</text>`;
+        }).join('')}
+        <line x1="${mapX(5e6).toFixed(1)}" y1="${mapY(5e6 * med).toFixed(1)}" x2="${mapX(3.2e9).toFixed(1)}" y2="${mapY(3.2e9 * med).toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.42" stroke-dasharray="4 3"/>
+        <text x="${padL + 8}" y="${padT + 10}" fill="#38bdf8" fill-opacity="0.82" font-size="9.5" font-family="ui-monospace,monospace">Dashed line: ${med.toFixed(2)}x live peer median</text>
+        ${dots}
+        ${labels}
+      </svg>
+    </div>`;
   }
 
-  function renderDrawer(row) {
+  function renderDrawer(row, cal) {
     if (!row) return '';
-    const steps = getFarmStepsForRow(row);
+    const steps = buildFarmPlan(row);
     const catKey = row.category || 'Uncategorized';
-    const comp = DATA.category_comps[catKey];
+    const comp = cal.comps[catKey];
     const sameCatPeers = DATA.live
       .filter((p) => (p.category || 'Uncategorized') === catKey)
-      .slice(0, 4);
-    const peerList = sameCatPeers.length > 0 ? sameCatPeers : DATA.live.slice(0, 4);
+      .slice(0, 3);
+    const peerList = sameCatPeers.length > 0 ? sameCatPeers : DATA.live.slice(0, 3);
     const gradeCls = row.confidence_grade === 'A' ? 'badge-grade-a' : row.confidence_grade === 'B' ? 'badge-grade-b' : 'badge-grade-c';
     const riskFlags = row.farm_summary.risk_flags || [];
 
     const factors = [
-      {
-        name: 'Category Comp',
-        val: `${row.category_multiple.toFixed(2)}x`,
-        pct: clamp((row.category_multiple / 0.65) * 100, 12, 100),
-        color: '#38bdf8',
-      },
-      {
-        name: '7d Momentum',
-        val: `${row.growth_multiplier.toFixed(2)}x`,
-        pct: clamp((row.growth_multiplier / 1.54) * 100, 12, 100),
-        color: row.growth_multiplier >= 1 ? '#10b981' : '#f43f5e',
-      },
-      {
-        name: 'Pre-Token Age',
-        val: `${row.maturity_multiplier.toFixed(2)}x`,
-        pct: clamp(row.maturity_multiplier * 100, 12, 100),
-        color: '#a78bfa',
-      },
-      {
-        name: 'Multi-Chain',
-        val: `${row.chain_multiplier.toFixed(2)}x`,
-        pct: clamp((row.chain_multiplier / 1.2) * 100, 12, 100),
-        color: '#f59e0b',
-      },
+      { name: 'Category Comp', val: `${row.category_multiple.toFixed(2)}x`, pct: clamp((row.category_multiple / 0.65) * 100, 12, 100), color: '#38bdf8' },
+      { name: '7d Momentum', val: `${row.growth_multiplier.toFixed(2)}x`, pct: clamp((row.growth_multiplier / 1.54) * 100, 12, 100), color: row.growth_multiplier >= 1 ? '#10b981' : '#f43f5e' },
+      { name: 'Pre-Token Age', val: `${row.maturity_multiplier.toFixed(2)}x`, pct: clamp(row.maturity_multiplier * 100, 12, 100), color: '#a78bfa' },
+      { name: 'Multi-Chain', val: `${row.chain_multiplier.toFixed(2)}x`, pct: clamp((row.chain_multiplier / 1.2) * 100, 12, 100), color: '#f59e0b' },
     ];
 
     return `<aside class="drawer" aria-label="Protocol detail">
@@ -343,9 +381,9 @@
           <h2 class="drawer-title">
             <span>#${row.rank} ${esc(row.name)}</span>
             <span class="badge ${row.tier === 'watchlist' ? 'badge-wl' : 'badge-early'}">${row.tier === 'watchlist' ? 'Watchlist' : 'Early'}</span>
-            <span class="badge ${gradeCls}" title="Data confidence score ${row.confidence_score}/100">Grade ${esc(row.confidence_grade)}</span>
+            <span class="badge ${gradeCls}" title="Data confidence ${row.confidence_score}/100">Grade ${esc(row.confidence_grade)}</span>
           </h2>
-          <div class="drawer-sub">${esc(catKey)} · ${row.chains.slice(0, 5).map(esc).join(', ') || 'Multi-chain'}${row.chains.length > 5 ? ` +${row.chains.length - 5} chains` : ''} · Age ${fmtAge(row.age_days)}</div>
+          <div class="drawer-sub">${esc(catKey)} · ${row.chains.slice(0, 5).map(esc).join(', ') || 'Multi-chain'}${row.chains.length > 5 ? ` +${row.chains.length - 5}` : ''} · Age ${fmtAge(row.age_days)} · 7d ${fmtPct(row.change_7d)}</div>
         </div>
         <button class="drawer-close" data-action="close-drawer" title="Close detail" aria-label="Close detail">&times;</button>
       </div>
@@ -359,14 +397,14 @@
         <div class="val-box">
           <div class="val-box-label">Est. Airdrop (${state.cfg.airdrop_alloc_pct}%)</div>
           <div class="val-box-num green">${fmtUsd(row.airdrop_pool_usd)}</div>
-          <div class="val-box-sub">~${fmtUsd(row.est_yield_per_1k)} per $1k TVL · TVL ${fmtUsd(row.tvl_usd)}</div>
+          <div class="val-box-sub">~${fmtUsd(row.est_yield_per_1k)} / $1k TVL · TVL ${fmtUsd(row.tvl_usd)}</div>
         </div>
       </div>
 
-      <div style="margin-top:6px">${renderRangeSvg(row)}</div>
+      <div style="margin-top:4px">${renderRangeSvg(row)}</div>
 
       <div class="drawer-section">
-        <h3>Valuation Waterfall (Eff. Multiple ${row.effective_multiple.toFixed(2)}x TVL)</h3>
+        <h3><span>Valuation Waterfall (Eff. ${row.effective_multiple.toFixed(2)}x TVL)</span><span style="color:var(--text-2);font-family:var(--font-mono)">${comp ? `${comp.peer_count} live ${esc(catKey)} peers` : `${DATA.live_peer_count} live peers`}</span></h3>
         <div class="factor-list">
           ${factors
             .map(
@@ -378,24 +416,13 @@
             )
             .join('')}
         </div>
-        <div style="font-size:11px;color:var(--text-3);margin-top:5px">
-          ${
-            comp && comp.peer_count > 0
-              ? `Calibrated from ${comp.peer_count} live ${esc(catKey)} peers (raw median ${comp.raw_median.toFixed(2)}x, IQR ${(row.bear_ratio * 100).toFixed(0)}%–${(row.bull_ratio * 100).toFixed(0)}% band).`
-              : `No live peers in ${esc(catKey)}; using global live median (${DATA.global_comp_median.toFixed(2)}x across ${DATA.live_peer_count} peers).`
-          }
-        </div>
       </div>
 
       <div class="drawer-section">
-        <h3>Actionable Farm Plan (${steps.length} Steps · ${esc(row.farm_summary.primary_chain)})</h3>
-        <div class="risk-strip">
-          ${
-            riskFlags.length > 0
-              ? riskFlags.map((f) => `<span class="risk-pill">! ${esc(f)}</span>`).join('')
-              : '<span class="risk-pill ok">Low-Gas Clean Profile</span>'
-          }
-        </div>
+        <h3>
+          <span>Actionable Farm Plan (6 Steps · ${esc(row.farm_summary.primary_chain)})</span>
+          <span class="risk-pill ${riskFlags.length > 0 ? '' : 'ok'}" style="font-size:9.5px;padding:1px 6px">${riskFlags.length > 0 ? '! ' + esc(riskFlags[0]) : 'Low-Gas Clean'}</span>
+        </h3>
         <div class="farm-kpis">
           <div class="farm-kpi"><span>Capital</span><strong>$${row.farm_summary.capital_usd}</strong></div>
           <div class="farm-kpi"><span>Est. Gas</span><strong>~$${row.farm_summary.est_gas_usd}</strong></div>
@@ -411,12 +438,14 @@
               return `<li class="step-item ${checked ? 'done' : ''}">
                 <input type="checkbox" class="step-check" data-step-key="${esc(key)}" ${checked ? 'checked' : ''} aria-label="Mark step ${idx + 1} complete">
                 <div class="step-body">
-                  <div class="step-phase">${esc(st.phase)}</div>
-                  <div class="step-text">${esc(st.action)}</div>
-                  <div class="step-tags">
-                    <span class="step-tag cost">Cost: ${esc(st.cost)}</span>
-                    <span class="step-tag time">Time: ${esc(st.time)}</span>
+                  <div class="step-head">
+                    <span class="step-phase">${esc(st.phase)}</span>
+                    <span class="step-tags">
+                      <span class="step-tag cost">${esc(st.cost)}</span>
+                      <span class="step-tag time">${esc(st.time)}</span>
+                    </span>
                   </div>
+                  <div class="step-text">${esc(st.action)}</div>
                 </div>
               </li>`;
             })
@@ -425,13 +454,13 @@
       </div>
 
       <div class="drawer-section">
-        <h3>${sameCatPeers.length > 0 ? `Live ${esc(catKey)} Comps` : 'Top Live Market Comps'}</h3>
+        <h3><span>${sameCatPeers.length > 0 ? `Live ${esc(catKey)} Comps` : 'Top Live Market Comps'}</span><span>Empirical MCap / TVL</span></h3>
         <div class="peer-list">
           ${peerList
             .map(
               (p) => `<div class="peer-row">
-                <div><strong>${esc(p.name)}</strong> <span style="color:var(--text-3)">${esc(p.symbol || '')} · TVL ${fmtUsd(p.tvl_usd)}</span></div>
-                <span class="peer-ratio">${p.mcap_tvl_ratio.toFixed(2)}x MCap/TVL</span>
+                <div><strong>${esc(p.name)}</strong> <span style="color:var(--text-3)">${esc(p.symbol || '')} · TVL ${fmtUsd(p.tvl_usd)} · MCap ${fmtUsd(p.mcap_usd)}</span></div>
+                <span class="peer-ratio">${p.mcap_tvl_ratio.toFixed(2)}x</span>
               </div>`,
             )
             .join('')}
@@ -439,7 +468,7 @@
       </div>
 
       <div class="notice">
-        <strong>Record note:</strong> ${esc(row.name)} records no token on DefiLlama as of ${esc(DATA.as_of)} (null mcap, CoinGecko id, and symbol).${row.sibling_token ? ` Note: sibling product ${esc(row.sibling_token)} trades in snapshot.` : ''} Implied value is a model estimate from snapshot metrics, not a guarantee of a token launch.
+        <strong>Record note:</strong> ${esc(row.name)} records no token on DefiLlama (${esc(DATA.as_of)}).${row.sibling_token ? ` Sibling ${esc(row.sibling_token)} trades.` : ''} Implied value is a model estimate, not a launch prediction.
       </div>
     </aside>`;
   }
@@ -544,7 +573,7 @@
                       <div class="val-range">${fmtUsd(r.bear_value_usd)} – ${fmtUsd(r.bull_value_usd)}</div>
                     </td>
                     <td class="num"><span class="yield-pill">${fmtUsd(r.est_yield_per_1k)}</span></td>
-                    <td class="col-farm"><span class="farm-chip"><strong>$${r.farm_summary.capital_usd}</strong> · ${r.farm_summary.hold_days}d · ${esc(r.farm_summary.primary_chain)}</span></td>
+                    <td class="col-farm"><span class="farm-chip"><strong>${esc(r.farm_summary.action_tag || 'Deposit')}</strong> · $${r.farm_summary.capital_usd} · ~$${r.farm_summary.est_gas_usd} · ${r.farm_summary.hold_days}d</span></td>
                   </tr>`;
                 })
                 .join('')
@@ -554,7 +583,7 @@
   }
 
   function render() {
-    const board = recomputeBoard();
+    const { board, cal } = recomputeBoard();
     const opts = getUniqueOptions(board);
     const filtered = state.scope === 'live' ? [] : sortRows(filterPreTokenRows(board));
     const maxImplied = board[0]?.implied_value_usd || 1;
@@ -617,7 +646,7 @@
         </div>
       </section>
 
-      ${state.scope !== 'live' && !selectedRow ? renderMarketViz(board, filtered) : ''}
+      ${state.scope !== 'live' && !selectedRow && !state.sandboxOpen ? renderMethodRibbon(board) : ''}
 
       ${
         state.sandboxOpen
@@ -644,6 +673,7 @@
                   <input type="range" min="5" max="20" step="1" value="${state.cfg.airdrop_alloc_pct}" data-cfg="airdrop_alloc_pct">
                 </div>
               </div>
+              ${renderScatterSvg(board, filtered, cal.globalMedian)}
             </section>`
           : ''
       }
@@ -694,7 +724,7 @@
 
       <main class="workspace ${selectedRow && state.scope !== 'live' ? 'has-drawer' : ''}">
         ${state.scope === 'live' ? renderLiveTable() : renderPreTokenTable(filtered, maxImplied)}
-        ${state.scope !== 'live' ? renderDrawer(selectedRow) : ''}
+        ${state.scope !== 'live' ? renderDrawer(selectedRow, cal) : ''}
       </main>
 
       <footer class="footer-note">
